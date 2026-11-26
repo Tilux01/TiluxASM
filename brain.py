@@ -5,7 +5,7 @@ import threading
 from openai import OpenAI
 from dotenv import load_dotenv
 
-from actions import execute_bash_command, save_to_memory, remove_from_memory, update_settings, execute_python_code, generate_image, remove_image_background, smart_action_router, log_failed_action, execute_batched_perception_action, execute_category_task, fast_browser_surf
+from actions import execute_bash_command, save_to_memory, remove_from_memory, update_settings, execute_python_code, generate_image, remove_image_background, smart_action_router, log_failed_action, execute_batched_perception_action, click_screen_element, execute_category_task, fast_browser_surf
 from memory import load_memory
 
 load_dotenv()
@@ -301,6 +301,7 @@ You have native tools to execute commands, automate apps, and manage settings on
   - Pre-installed runtime packages: `pyautogui`, `pyperclip`, `pygetwindow`, `mss`, `pytesseract`, `requests`, `PIL`, `playwright`, `browser-use`. Do NOT try to `pip install` them or check virtual environments; execute directly.
   - **SPEED & RESILIENCE:** Prefer keyboard shortcuts over mouse clicks. Use `pyperclip.copy()` + `hotkey({paste_hotkey})` for text injection to prevent typing lags.
   - **APP FOCUS:** Ensure target app window is focused before sending keystrokes (`smart_action_router(app, "focus")` or OS window manager).
+- `click_screen_element`: THE FASTEST & MOST ACCURATE WAY TO CLICK ANY BUTTON, LINK, OR UI ELEMENT. Uses accelerated contrast-enhanced OCR and bounding-box calculation to find buttons, tabs, or links on screen and click their exact coordinates with zero guessing. Use this whenever the user asks to click, press, or tap a button or UI element on screen.
 - `fast_browser_surf`: THE FASTEST WAY TO SURF THE WEB, SEARCH, AND AUTOMATE BROWSERS. Use 'search' to find live web info (<1.5s), 'read' to extract clean page text/markdown without opening heavy windows (<0.8s), or 'interact' for dynamic form filling and clicking. Runs silently with zero lag across Windows, macOS, and Linux.
   - **WEB AUTOMATION POLICIES:** For complex web tasks or programmatic scripts, use `fast_browser_surf`, `playwright`, or `browser-use`. Always sandbox browser profiles into the OS temp directory (`tempfile.gettempdir()`) to preserve login sessions without locking active windows.
   - **SILENT BACKGROUND FIRST:** Media, web tasks, file manipulation, and system commands should execute silently in the background without bringing windows to front or taking desktop screenshots unless requested by the user.
@@ -552,6 +553,36 @@ TOOLS = [
                     }
                 },
                 "required": ["app_name", "expected_text"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "click_screen_element",
+            "description": "Finds a UI button, link, tab, or text label on screen using accelerated contrast-enhanced OCR and clicks it. Solves the problem of clicking buttons on desktop apps, websites, or system dialogues with exact bounding-box calculation.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target_text": {
+                        "type": "string",
+                        "description": "The exact or partial text of the button, link, tab, or element to click (e.g. 'Submit', 'Next', 'Reject all', 'Settings')"
+                    },
+                    "button": {
+                        "type": "string",
+                        "enum": ["left", "right", "middle"],
+                        "description": "Mouse button to click (default: 'left')"
+                    },
+                    "clicks": {
+                        "type": "integer",
+                        "description": "Number of clicks: 1 for single click, 2 for double click (default: 1)"
+                    },
+                    "app_name": {
+                        "type": "string",
+                        "description": "Optional name of the target app to focus before clicking (e.g. 'Chrome', 'Notepad', 'Slack')"
+                    }
+                },
+                "required": ["target_text"]
             }
         }
     },
@@ -1594,6 +1625,16 @@ class Brain:
                             self.current_status = f"Batched perception for {app_n}..."
                             result = execute_batched_perception_action(app_n, exp_t, act_k)
                             steps_taken.append(f"Executed batched perception for {app_n}")
+                        elif function_name == "click_screen_element":
+                            t_text = args.get("target_text", "")
+                            btn = args.get("button", "left")
+                            clks = args.get("clicks", 1)
+                            app_n = args.get("app_name", "")
+                            self.current_status = f"Clicking '{t_text}' on screen..."
+                            self.current_command = f"click_screen_element({t_text})"
+                            self.notify_event_update()
+                            result = click_screen_element(t_text, button=btn, clicks=clks, app_name=app_n)
+                            steps_taken.append(f"Clicked screen element '{t_text}'")
                         elif function_name == "execute_category_task":
                             cat = args.get("category", "")
                             payl_json = args.get("payload_json", "{}")
