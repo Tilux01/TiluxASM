@@ -32,3 +32,9 @@ piper-tts
 numpy
 sounddevice
 vosk
+opencv-python-headless>=4.5.1
+rapidocr-onnxruntime>=1.3.0
+pywinauto; sys_platform == 'win32'
+winsdk; sys_platform == 'win32'
+pyobjc-framework-Vision; sys_platform == 'darwin'
+pyobjc-framework-ApplicationServices; sys_platform == 'darwin'

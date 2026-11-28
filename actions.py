@@ -1,4 +1,7 @@
+import os
+import sys
 import subprocess
+import platform
 from memory import save_fact, forget_fact
 
 def save_to_memory(fact_or_rule: str) -> str:
@@ -214,6 +217,7 @@ def execute_python_code(code: str) -> str:
     import uuid
     import subprocess
     import re
+    import platform
 
     # Save code to a temp file in the OS temp directory to avoid CWD permission errors
     temp_dir = tempfile.gettempdir()
@@ -734,7 +738,7 @@ def get_app_window_region(app_name: str):
             cmd = f'''osascript -e 'tell application "System Events" to tell (first process whose name contains "{app_name}") to get {{position, size}} of window 1' '''
             res = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=2)
             if res.returncode == 0 and res.stdout.strip():
-                nums = re.findall(r'\\d+', res.stdout)
+                nums = re.findall(r'\d+', res.stdout)
                 if len(nums) >= 4:
                     return {"left": int(nums[0]), "top": int(nums[1]), "width": int(nums[2]), "height": int(nums[3])}
         except Exception:
@@ -795,20 +799,40 @@ start_time = time.time()
 max_wait = 5.0 # seconds
 
 # 2. Local perception loop with fast OCR
-if has_ocr and "{expected_text}":
+if "{expected_text}":
     try:
+        rapid_eng = None
+        try:
+            from rapidocr_onnxruntime import RapidOCR
+            import numpy as np
+            rapid_eng = RapidOCR()
+        except Exception:
+            rapid_eng = None
+
         import mss
         with mss.MSS() as sct:
             while time.time() - start_time < max_wait:
                 sct_img = sct.grab(sct.monitors[0])
                 img = Image.frombytes("RGB", sct_img.size, sct_img.bgra, "raw", "BGRX")
-                gray = img.convert("L")
-                enhanced = ImageEnhance.Contrast(gray).enhance(1.8)
-                text = pytesseract.image_to_string(enhanced, config="--oem 1 --psm 11 -c tessedit_do_invert=0")
+                if rapid_eng:
+                    try:
+                        res, _ = rapid_eng(np.array(img))
+                        text = " ".join([item[1] for item in (res or [])])
+                    except Exception:
+                        gray = img.convert("L")
+                        enhanced = ImageEnhance.Contrast(gray).enhance(1.8)
+                        text = pytesseract.image_to_string(enhanced, config="--oem 1 --psm 11 -c tessedit_do_invert=0")
+                elif has_ocr:
+                    gray = img.convert("L")
+                    enhanced = ImageEnhance.Contrast(gray).enhance(1.8)
+                    text = pytesseract.image_to_string(enhanced, config="--oem 1 --psm 11 -c tessedit_do_invert=0")
+                else:
+                    text = ""
+
                 if "{expected_text}".lower() in text.lower():
                     found = True
                     break
-                time.sleep(0.3)
+                time.sleep(0.2)
     except Exception:
         pass
 
@@ -827,9 +851,102 @@ print(f"Batched action completed for {app_name}. OCR Text Found: {{found}}")
 """
     return execute_python_code(python_script)
 
+_RAPID_OCR_INSTANCE = None
+
+def get_rapid_ocr():
+    global _RAPID_OCR_INSTANCE
+    if _RAPID_OCR_INSTANCE is None:
+        try:
+            from rapidocr_onnxruntime import RapidOCR
+            _RAPID_OCR_INSTANCE = RapidOCR()
+        except Exception:
+            _RAPID_OCR_INSTANCE = False
+    return _RAPID_OCR_INSTANCE if _RAPID_OCR_INSTANCE is not False else None
+
+def extract_screen_text_boxes(img, offset_x: int = 0, offset_y: int = 0):
+    """
+    Extracts text boxes [(text, left, top, right, bottom, cx, cy, score, engine)]
+    using Tier 2 RapidOCR (PP-OCRv4 ONNX) if available, with automatic Tier 3 Tesseract fallback.
+    """
+    results = []
+
+    # Tier 2: RapidOCR (high speed, accurate bounding boxes)
+    rapid = get_rapid_ocr()
+    if rapid is not None:
+        try:
+            import numpy as np
+            img_np = np.array(img)
+            ocr_res, _ = rapid(img_np)
+            if ocr_res:
+                for box, txt, score in ocr_res:
+                    clean_t = txt.strip()
+                    if not clean_t:
+                        continue
+                    xs = [pt[0] for pt in box]
+                    ys = [pt[1] for pt in box]
+                    left = int(min(xs)) + offset_x
+                    right = int(max(xs)) + offset_x
+                    top = int(min(ys)) + offset_y
+                    bottom = int(max(ys)) + offset_y
+                    cx = int((left + right) // 2)
+                    cy = int((top + bottom) // 2)
+                    results.append({
+                        "text": clean_t,
+                        "left": left,
+                        "top": top,
+                        "right": right,
+                        "bottom": bottom,
+                        "width": right - left,
+                        "height": bottom - top,
+                        "cx": cx,
+                        "cy": cy,
+                        "score": float(score),
+                        "engine": "rapidocr"
+                    })
+                if results:
+                    return results
+        except Exception:
+            pass
+
+    # Tier 3: Tesseract OCR fallback
+    try:
+        import pytesseract
+        from PIL import ImageEnhance
+        gray = img.convert("L")
+        enhancer = ImageEnhance.Contrast(gray)
+        enhanced = enhancer.enhance(1.8)
+        data = pytesseract.image_to_data(enhanced, output_type=pytesseract.Output.DICT, config="--oem 1 --psm 11 -c tessedit_do_invert=0")
+        n_boxes = len(data["text"])
+        for i in range(n_boxes):
+            w = data["text"][i].strip()
+            if w:
+                left = data["left"][i] + offset_x
+                top = data["top"][i] + offset_y
+                width = data["width"][i]
+                height = data["height"][i]
+                right = left + width
+                bottom = top + height
+                results.append({
+                    "text": w,
+                    "left": left,
+                    "top": top,
+                    "right": right,
+                    "bottom": bottom,
+                    "width": width,
+                    "height": height,
+                    "cx": int(left + width // 2),
+                    "cy": int(top + height // 2),
+                    "score": float(data.get("conf", [80])[i]) / 100.0 if "conf" in data else 0.8,
+                    "engine": "tesseract"
+                })
+    except Exception:
+        pass
+
+    return results
+
 def click_screen_element(target_text: str, button: str = "left", clicks: int = 1, app_name: str = "") -> str:
     """
-    Finds a UI button, link, tab, or text label on screen using accelerated contrast-enhanced OCR and clicks it.
+    Finds a UI button, link, tab, or text label on screen using accelerated multi-tier OCR (RapidOCR ONNX & Tesseract) and clicks it.
     Solves the problem of clicking buttons on desktop apps, websites, or system dialogues with exact bounding-box calculation.
     Supports Windows, macOS, and Linux with automatic window-cropping and high-speed recognition.
     """
@@ -855,8 +972,8 @@ def click_screen_element(target_text: str, button: str = "left", clicks: int = 1
         region = get_app_window_region(app_name)
         
     try:
-        import mss, pytesseract, pyautogui
-        from PIL import Image, ImageEnhance
+        import mss, pyautogui
+        from PIL import Image
 
         with mss.MSS() as sct:
             monitor = region if region else sct.monitors[0]
@@ -866,67 +983,58 @@ def click_screen_element(target_text: str, button: str = "left", clicks: int = 1
         offset_x = monitor.get("left", 0)
         offset_y = monitor.get("top", 0)
 
-        # Contrast enhancement to cleanly detect button borders and dark-mode text
-        gray = img.convert("L")
-        enhancer = ImageEnhance.Contrast(gray)
-        enhanced = enhancer.enhance(1.8)
-
-        data = pytesseract.image_to_data(enhanced, output_type=pytesseract.Output.DICT, config="--oem 1 --psm 11 -c tessedit_do_invert=0")
-        
-        n_boxes = len(data["text"])
-        clean_words = []
-        word_indices = []
-        for i in range(n_boxes):
-            w = data["text"][i].strip()
-            if w:
-                clean_words.append(w.lower())
-                word_indices.append(i)
+        boxes = extract_screen_text_boxes(img, offset_x=offset_x, offset_y=offset_y)
+        if not boxes:
+            if region:
+                return click_screen_element(target_text, button=button, clicks=clicks, app_name="")
+            return f"Button/Element '{target_text}' could not be located on screen via OCR."
 
         target_clean = target_text.lower().strip()
         target_tokens = target_clean.split()
         if not target_tokens:
             return f"Error: Empty target text provided."
 
+        clean_words = [b["text"].lower() for b in boxes]
         best_match = None
         best_score = 0.0
         window_size = len(target_tokens)
 
+        # 1. Contiguous phrase match with sliding window
         for i in range(len(clean_words) - window_size + 1):
             window_text = " ".join(clean_words[i:i + window_size])
             score = difflib.SequenceMatcher(None, target_clean, window_text).ratio()
             if score > best_score and score >= 0.65:
                 best_score = score
-                indices = [word_indices[i + j] for j in range(window_size)]
-                left = min(data["left"][idx] for idx in indices) + offset_x
-                top = min(data["top"][idx] for idx in indices) + offset_y
-                right = max(data["left"][idx] + data["width"][idx] for idx in indices) + offset_x
-                bottom = max(data["top"][idx] + data["height"][idx] for idx in indices) + offset_y
+                matched_boxes = boxes[i:i + window_size]
+                left = min(b["left"] for b in matched_boxes)
+                top = min(b["top"] for b in matched_boxes)
+                right = max(b["right"] for b in matched_boxes)
+                bottom = max(b["bottom"] for b in matched_boxes)
                 best_match = {
                     "matched_text": window_text,
                     "score": round(score, 3),
                     "center_x": int((left + right) // 2),
                     "center_y": int((top + bottom) // 2),
-                    "bbox": (int(left), int(top), int(right - left), int(bottom - top))
+                    "bbox": (int(left), int(top), int(right - left), int(bottom - top)),
+                    "engine": matched_boxes[0]["engine"]
                 }
                 if score == 1.0:
                     break
 
+        # 2. Substring / single token fuzzy match fallback
         if not best_match:
-            for i in range(len(clean_words)):
+            for b in boxes:
+                w = b["text"].lower()
                 for t in target_tokens:
-                    if len(t) >= 3 and len(clean_words[i]) >= 3:
-                        if t == clean_words[i] or (len(t) >= 4 and t in clean_words[i]):
-                            idx = word_indices[i]
-                            left = data["left"][idx] + offset_x
-                            top = data["top"][idx] + offset_y
-                            right = left + data["width"][idx]
-                            bottom = top + data["height"][idx]
+                    if len(t) >= 3 and len(w) >= 3:
+                        if t == w or (len(t) >= 4 and t in w):
                             best_match = {
-                                "matched_text": clean_words[i],
+                                "matched_text": b["text"],
                                 "score": 0.8,
-                                "center_x": int((left + right) // 2),
-                                "center_y": int((top + bottom) // 2),
-                                "bbox": (int(left), int(top), int(right - left), int(bottom - top))
+                                "center_x": b["cx"],
+                                "center_y": b["cy"],
+                                "bbox": (b["left"], b["top"], b["width"], b["height"]),
+                                "engine": b["engine"]
                             }
                             break
                 if best_match:
@@ -943,7 +1051,7 @@ def click_screen_element(target_text: str, button: str = "left", clicks: int = 1
         
         pyautogui.moveTo(cx, cy, duration=0.2)
         pyautogui.click(cx, cy, button=button, clicks=clicks)
-        return f"Successfully clicked element '{best_match['matched_text']}' at screen coordinates ({cx}, {cy}) with match confidence {best_match['score']}."
+        return f"Successfully clicked element '{best_match['matched_text']}' at screen coordinates ({cx}, {cy}) via {best_match.get('engine', 'OCR')} (confidence: {best_match['score']})."
     except Exception as e:
         return f"OCR click error for '{target_text}': {e}"
 

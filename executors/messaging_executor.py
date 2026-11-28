@@ -77,19 +77,37 @@ def run_messaging_task(data: dict) -> dict:
     except ImportError:
         has_ocr = False
         
-    if has_ocr:
+    rapid_eng = None
+    try:
+        from rapidocr_onnxruntime import RapidOCR
+        import numpy as np
+        rapid_eng = RapidOCR()
+    except Exception:
+        rapid_eng = None
+
+    if has_ocr or rapid_eng:
         ocr_start = time.time()
         try:
             with mss.MSS() as sct:
                 while time.time() - ocr_start < 4.0:
                     sct_img = sct.grab(sct.monitors[0])
                     img = Image.frombytes("RGB", sct_img.size, sct_img.bgra, "raw", "BGRX")
-                    gray = img.convert("L")
-                    enhanced = ImageEnhance.Contrast(gray).enhance(1.8)
-                    text = pytesseract.image_to_string(enhanced, config="--oem 1 --psm 11 -c tessedit_do_invert=0").lower()
+                    if rapid_eng:
+                        try:
+                            res, _ = rapid_eng(np.array(img))
+                            text = " ".join([item[1] for item in (res or [])]).lower()
+                        except Exception:
+                            gray = img.convert("L")
+                            enhanced = ImageEnhance.Contrast(gray).enhance(1.8)
+                            text = pytesseract.image_to_string(enhanced, config="--oem 1 --psm 11 -c tessedit_do_invert=0").lower()
+                    else:
+                        gray = img.convert("L")
+                        enhanced = ImageEnhance.Contrast(gray).enhance(1.8)
+                        text = pytesseract.image_to_string(enhanced, config="--oem 1 --psm 11 -c tessedit_do_invert=0").lower()
+
                     if "search" in text or "chats" in text or "message" in text:
                         break
-                    time.sleep(0.3)
+                    time.sleep(0.2)
         except Exception:
             pass
             
