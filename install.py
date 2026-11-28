@@ -26,9 +26,9 @@ def install_system_dependencies():
         if subprocess.run("command -v apt-get", shell=True, stdout=subprocess.DEVNULL).returncode == 0:
             print("Please provide your sudo password to install OS-level packages if prompted.", flush=True)
             run_command("sudo apt-get update", fatal=False)
-            run_command("sudo apt-get install -y python3-xlib scrot xdotool portaudio19-dev ffmpeg cmake tesseract-ocr wmctrl", fatal=False)
+            run_command("sudo apt-get install -y python3-xlib scrot xdotool portaudio19-dev ffmpeg cmake tesseract-ocr tesseract-ocr-eng wmctrl", fatal=False)
         else:
-            print("Notice: 'apt-get' not found. Please install xdotool, scrot, python3-xlib, and wmctrl using your package manager manually.", flush=True)
+            print("Notice: 'apt-get' not found. Please install xdotool, scrot, python3-xlib, wmctrl, and tesseract-ocr manually.", flush=True)
     elif os_name == "Darwin":
         print("macOS detected. Checking Homebrew dependencies...", flush=True)
         if subprocess.run("command -v brew", shell=True, stdout=subprocess.DEVNULL).returncode == 0:
@@ -40,11 +40,21 @@ def install_system_dependencies():
         print("Windows detected. Checking system dependencies (FFmpeg, Tesseract)...", flush=True)
         ffmpeg_found = subprocess.run("ffmpeg -version", shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
         tesseract_found = subprocess.run("tesseract --version", shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+        if not tesseract_found:
+            win_cands = [
+                r"C:\Program Files\Tesseract-OCR\tesseract.exe",
+                r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe",
+                os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "Tesseract-OCR", "tesseract.exe")
+            ]
+            for p in win_cands:
+                if os.path.isfile(p):
+                    tesseract_found = True
+                    break
         
         if ffmpeg_found:
             print("✅ FFmpeg is already installed and in PATH.", flush=True)
         if tesseract_found:
-            print("✅ Tesseract OCR is already installed and in PATH.", flush=True)
+            print("✅ Tesseract OCR is already installed.", flush=True)
 
         if not ffmpeg_found or not tesseract_found:
             has_winget = subprocess.run("winget --version", shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0

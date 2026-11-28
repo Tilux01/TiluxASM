@@ -619,6 +619,129 @@ pyautogui.hotkey(mod_key, 'v')
     exec_res = execute_python_code(python_script)
     return f"Executed Tier 2 Focus & Shortcut sequence for {app_name}: {exec_res}"
 
+def configure_tesseract_environment():
+    """
+    Auto-detects and configures Tesseract OCR executable path, tessdata directory,
+    and single-threaded runtime across Windows, macOS, and Linux.
+    Ensures seamless execution on Apple Silicon/Intel Macs, Windows 10/11, and Linux distributions.
+    """
+    import os, sys, platform, shutil
+    os.environ["OMP_THREAD_LIMIT"] = "1"
+    
+    tess_bin = shutil.which("tesseract")
+    sys_name = platform.system()
+    
+    if not tess_bin:
+        cand_paths = []
+        if sys_name == "Windows":
+            cand_paths = [
+                r"C:\Program Files\Tesseract-OCR\tesseract.exe",
+                r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe",
+                os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "Tesseract-OCR", "tesseract.exe"),
+                os.path.join(os.environ.get("ProgramFiles", ""), "Tesseract-OCR", "tesseract.exe"),
+                os.path.join(os.environ.get("ProgramFiles(x86)", ""), "Tesseract-OCR", "tesseract.exe"),
+            ]
+        elif sys_name == "Darwin":
+            cand_paths = [
+                "/opt/homebrew/bin/tesseract",       # Apple Silicon Homebrew
+                "/usr/local/bin/tesseract",          # Intel Mac Homebrew
+                "/opt/local/bin/tesseract",          # MacPorts
+                "/usr/bin/tesseract",
+            ]
+        elif sys_name == "Linux":
+            cand_paths = [
+                "/usr/bin/tesseract",
+                "/usr/local/bin/tesseract",
+                "/bin/tesseract",
+                "/snap/bin/tesseract",
+            ]
+        for p in cand_paths:
+            if p and os.path.isfile(p):
+                tess_bin = p
+                break
+                
+    if tess_bin:
+        tess_dir = os.path.dirname(tess_bin)
+        curr_path = os.environ.get("PATH", "")
+        if tess_dir not in curr_path:
+            os.environ["PATH"] = f"{tess_dir}{os.pathsep}{curr_path}"
+            
+        try:
+            import pytesseract
+            pytesseract.pytesseract.tesseract_cmd = tess_bin
+        except ImportError:
+            pass
+            
+        # Ensure TESSDATA_PREFIX is configured if missing
+        if "TESSDATA_PREFIX" not in os.environ:
+            tessdata_cand = os.path.join(tess_dir, "tessdata")
+            if os.path.isdir(tessdata_cand):
+                os.environ["TESSDATA_PREFIX"] = tessdata_cand
+            elif sys_name == "Darwin":
+                for td in ["/opt/homebrew/share/tessdata", "/usr/local/share/tessdata", "/usr/share/tessdata"]:
+                    if os.path.isdir(td):
+                        os.environ["TESSDATA_PREFIX"] = td
+                        break
+            elif sys_name == "Linux":
+                for td in ["/usr/share/tesseract-ocr/5/tessdata", "/usr/share/tesseract-ocr/4.00/tessdata", "/usr/share/tessdata"]:
+                    if os.path.isdir(td):
+                        os.environ["TESSDATA_PREFIX"] = td
+                        break
+                        
+    return tess_bin
+
+def get_app_window_region(app_name: str):
+    """
+    Returns {'left': int, 'top': int, 'width': int, 'height': int} for the target app,
+    enabling ultra-fast regional OCR (<2.5s) instead of full-desktop scanning.
+    Cross-platform support for Windows, macOS, and Linux.
+    """
+    if not app_name:
+        return None
+    import platform, subprocess, re
+    sys_name = platform.system()
+    app_clean = app_name.lower().strip()
+    
+    # 1. Windows: pygetwindow
+    if sys_name == "Windows":
+        try:
+            import pygetwindow as gw
+            wins = gw.getWindowsWithTitle(app_name)
+            if not wins:
+                wins = [w for w in gw.getAllWindows() if app_clean in w.title.lower()]
+            if wins:
+                w = wins[0]
+                return {"left": max(0, int(w.left)), "top": max(0, int(w.top)), "width": max(50, int(w.width)), "height": max(50, int(w.height))}
+        except Exception:
+            pass
+            
+    # 2. Linux: wmctrl
+    elif sys_name == "Linux":
+        try:
+            res = subprocess.run(["wmctrl", "-l", "-G"], capture_output=True, text=True, timeout=2)
+            for line in res.stdout.strip().split("\n"):
+                parts = line.split(None, 7)
+                if len(parts) >= 8:
+                    wid, desk, x, y, w, h, host, title = parts
+                    if app_clean in title.lower():
+                        return {"left": max(0, int(x)), "top": max(0, int(y)), "width": max(50, int(w)), "height": max(50, int(h))}
+        except Exception:
+            pass
+            
+    # 3. macOS: AppleScript System Events
+    elif sys_name == "Darwin":
+        try:
+            cmd = f'''osascript -e 'tell application "System Events" to tell (first process whose name contains "{app_name}") to get {{position, size}} of window 1' '''
+            res = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=2)
+            if res.returncode == 0 and res.stdout.strip():
+                nums = re.findall(r'\\d+', res.stdout)
+                if len(nums) >= 4:
+                    return {"left": int(nums[0]), "top": int(nums[1]), "width": int(nums[2]), "height": int(nums[3])}
+        except Exception:
+            pass
+            
+    return None
+
 def execute_batched_perception_action(app_name: str, expected_text: str, action_keys: str = "enter") -> str:
     """
     Executes a combined Perception-Action cycle in a single local Python loop without LLM round trips:
@@ -626,21 +749,34 @@ def execute_batched_perception_action(app_name: str, expected_text: str, action_
     2. Takes a local screenshot and checks for expected_text using pytesseract OCR.
     3. If text is found (or after timeout), fires action_keys immediately.
     """
-    python_script = f"""import subprocess, time, pyautogui, platform, os
+    python_script = f"""import subprocess, time, pyautogui, platform, os, shutil
 os.environ['OMP_THREAD_LIMIT'] = '1'
+
+# Cross-platform Tesseract executable discovery
+tess_bin = shutil.which('tesseract')
+sys_name = platform.system()
+if not tess_bin:
+    if sys_name == 'Windows':
+        cands = [r'C:\\Program Files\\Tesseract-OCR\\tesseract.exe', r'C:\\Program Files (x86)\\Tesseract-OCR\\tesseract.exe', os.path.join(os.environ.get('LOCALAPPDATA', ''), 'Programs', 'Tesseract-OCR', 'tesseract.exe')]
+    elif sys_name == 'Darwin':
+        cands = ['/opt/homebrew/bin/tesseract', '/usr/local/bin/tesseract', '/opt/local/bin/tesseract']
+    else:
+        cands = ['/usr/bin/tesseract', '/usr/local/bin/tesseract', '/bin/tesseract', '/snap/bin/tesseract']
+    for p in cands:
+        if p and os.path.isfile(p):
+            tess_bin = p
+            break
+
 try:
     import pytesseract
     from PIL import Image, ImageEnhance
-    if platform.system() == "Windows":
-        win_tess = r"C:\\Program Files\\Tesseract-OCR\\tesseract.exe"
-        if os.path.exists(win_tess):
-            pytesseract.pytesseract.tesseract_cmd = win_tess
+    if tess_bin:
+        pytesseract.pytesseract.tesseract_cmd = tess_bin
     has_ocr = True
 except ImportError:
     has_ocr = False
 
 # 1. Bring window to front
-sys_name = platform.system()
 if sys_name == "Linux":
     subprocess.run(["wmctrl", "-a", "{app_name}"], capture_output=True)
 elif sys_name == "Darwin":
@@ -668,11 +804,11 @@ if has_ocr and "{expected_text}":
                 img = Image.frombytes("RGB", sct_img.size, sct_img.bgra, "raw", "BGRX")
                 gray = img.convert("L")
                 enhanced = ImageEnhance.Contrast(gray).enhance(1.8)
-                text = pytesseract.image_to_string(enhanced, config="--psm 11")
+                text = pytesseract.image_to_string(enhanced, config="--oem 1 --psm 11 -c tessedit_do_invert=0")
                 if "{expected_text}".lower() in text.lower():
                     found = True
                     break
-                time.sleep(0.4)
+                time.sleep(0.3)
     except Exception:
         pass
 
@@ -695,11 +831,13 @@ def click_screen_element(target_text: str, button: str = "left", clicks: int = 1
     """
     Finds a UI button, link, tab, or text label on screen using accelerated contrast-enhanced OCR and clicks it.
     Solves the problem of clicking buttons on desktop apps, websites, or system dialogues with exact bounding-box calculation.
+    Supports Windows, macOS, and Linux with automatic window-cropping and high-speed recognition.
     """
     import os, time, platform, subprocess, difflib
-    os.environ["OMP_THREAD_LIMIT"] = "1"
+    configure_tesseract_environment()
     
-    # Optional: Focus target application window first
+    # Optional: Focus target application window first and retrieve its boundary
+    region = None
     if app_name:
         sys_name = platform.system()
         if sys_name == "Linux":
@@ -714,18 +852,14 @@ def click_screen_element(target_text: str, button: str = "left", clicks: int = 1
             except Exception:
                 pass
         time.sleep(0.3)
+        region = get_app_window_region(app_name)
         
     try:
         import mss, pytesseract, pyautogui
         from PIL import Image, ImageEnhance
-        
-        if platform.system() == "Windows":
-            win_tess = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
-            if os.path.exists(win_tess):
-                pytesseract.pytesseract.tesseract_cmd = win_tess
 
         with mss.MSS() as sct:
-            monitor = sct.monitors[0]
+            monitor = region if region else sct.monitors[0]
             shot = sct.grab(monitor)
             img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
             
@@ -737,7 +871,7 @@ def click_screen_element(target_text: str, button: str = "left", clicks: int = 1
         enhancer = ImageEnhance.Contrast(gray)
         enhanced = enhancer.enhance(1.8)
 
-        data = pytesseract.image_to_data(enhanced, output_type=pytesseract.Output.DICT, config="--psm 11")
+        data = pytesseract.image_to_data(enhanced, output_type=pytesseract.Output.DICT, config="--oem 1 --psm 11 -c tessedit_do_invert=0")
         
         n_boxes = len(data["text"])
         clean_words = []
@@ -799,6 +933,9 @@ def click_screen_element(target_text: str, button: str = "left", clicks: int = 1
                     break
 
         if not best_match:
+            # If a regional window crop was used and failed, retry once with full screen
+            if region:
+                return click_screen_element(target_text, button=button, clicks=clicks, app_name="")
             return f"Button/Element '{target_text}' could not be located on screen via OCR."
 
         cx = best_match["center_x"]
