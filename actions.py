@@ -863,10 +863,54 @@ def get_rapid_ocr():
             _RAPID_OCR_INSTANCE = False
     return _RAPID_OCR_INSTANCE if _RAPID_OCR_INSTANCE is not False else None
 
-def extract_screen_text_boxes(img, offset_x: int = 0, offset_y: int = 0):
+def is_junk_icon_token(text: str, score: float = 1.0, allowed_target: str = "") -> bool:
+    """
+    Identifies and filters icon-font glyph junk tokens (e.g. 'xn!!', 'nIl', '||', etc.)
+    that represent UI symbols/icons rather than genuine text.
+    """
+    clean = text.strip()
+    if not clean:
+        return True
+    if allowed_target and clean.lower() == allowed_target.lower().strip():
+        return False
+
+    alnum_chars = [c for c in clean if c.isalnum()]
+    # 1. Pure punctuation/symbols without any alphanumeric character (e.g. '...', '---', '>>>', '||', '!')
+    if not alnum_chars:
+        return True
+
+    length = len(clean)
+    if length <= 4:
+        # A. Trailing or repetitive symbols/exclamations (e.g. 'xn!!', 'x!', 'n!!', 'a--')
+        if any(clean.endswith(punct) for punct in ("!!", "??", "--", "..", "::", "||", "!", "?")):
+            return True
+
+        # B. Low-confidence short tokens: icon glyphs forced into text typically have low confidence
+        if score < 0.75:
+            valid_short_words = {"ok", "on", "in", "up", "to", "go", "no", "id", "ai", "tab", "run", "all", "new", "add", "cut", "log", "yes", "off", "back", "next", "save", "edit", "view", "file", "help", "open"}
+            if clean.lower() not in valid_short_words and not clean.isdigit():
+                return True
+
+        # C. Mixed noise patterns: punctuation mixed with few letters (e.g. 'x!', '!x', '|i')
+        punct_count = sum(1 for c in clean if not c.isalnum() and not c.isspace())
+        if punct_count > 0 and len(alnum_chars) <= 2 and score < 0.85:
+            return True
+
+        # D. Common icon glyph artifacts: ambiguous glyph sequences like 'nIl', 'lI1', 'iIl' with lower confidence
+        if all(c in "Il1i|!j" for c in clean) and score < 0.90:
+            return True
+
+    # 3. Low confidence general noise
+    if score < 0.40:
+        return True
+
+    return False
+
+def extract_screen_text_boxes(img, offset_x: int = 0, offset_y: int = 0, target_hint: str = ""):
     """
     Extracts text boxes [(text, left, top, right, bottom, cx, cy, score, engine)]
     using Tier 2 RapidOCR (PP-OCRv4 ONNX) if available, with automatic Tier 3 Tesseract fallback.
+    Filters out short, low-confidence icon-font glyph junk tokens.
     """
     results = []
 
@@ -880,7 +924,7 @@ def extract_screen_text_boxes(img, offset_x: int = 0, offset_y: int = 0):
             if ocr_res:
                 for box, txt, score in ocr_res:
                     clean_t = txt.strip()
-                    if not clean_t:
+                    if not clean_t or is_junk_icon_token(clean_t, float(score), allowed_target=target_hint):
                         continue
                     xs = [pt[0] for pt in box]
                     ys = [pt[1] for pt in box]
@@ -919,26 +963,28 @@ def extract_screen_text_boxes(img, offset_x: int = 0, offset_y: int = 0):
         n_boxes = len(data["text"])
         for i in range(n_boxes):
             w = data["text"][i].strip()
-            if w:
-                left = data["left"][i] + offset_x
-                top = data["top"][i] + offset_y
-                width = data["width"][i]
-                height = data["height"][i]
-                right = left + width
-                bottom = top + height
-                results.append({
-                    "text": w,
-                    "left": left,
-                    "top": top,
-                    "right": right,
-                    "bottom": bottom,
-                    "width": width,
-                    "height": height,
-                    "cx": int(left + width // 2),
-                    "cy": int(top + height // 2),
-                    "score": float(data.get("conf", [80])[i]) / 100.0 if "conf" in data else 0.8,
-                    "engine": "tesseract"
-                })
+            score = float(data.get("conf", [80])[i]) / 100.0 if "conf" in data else 0.8
+            if not w or is_junk_icon_token(w, score, allowed_target=target_hint):
+                continue
+            left = data["left"][i] + offset_x
+            top = data["top"][i] + offset_y
+            width = data["width"][i]
+            height = data["height"][i]
+            right = left + width
+            bottom = top + height
+            results.append({
+                "text": w,
+                "left": left,
+                "top": top,
+                "right": right,
+                "bottom": bottom,
+                "width": width,
+                "height": height,
+                "cx": int(left + width // 2),
+                "cy": int(top + height // 2),
+                "score": score,
+                "engine": "tesseract"
+            })
     except Exception:
         pass
 
@@ -983,7 +1029,7 @@ def click_screen_element(target_text: str, button: str = "left", clicks: int = 1
         offset_x = monitor.get("left", 0)
         offset_y = monitor.get("top", 0)
 
-        boxes = extract_screen_text_boxes(img, offset_x=offset_x, offset_y=offset_y)
+        boxes = extract_screen_text_boxes(img, offset_x=offset_x, offset_y=offset_y, target_hint=target_text)
         if not boxes:
             if region:
                 return click_screen_element(target_text, button=button, clicks=clicks, app_name="")
