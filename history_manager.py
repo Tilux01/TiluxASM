@@ -63,12 +63,18 @@ class HistoryManager:
         result.sort(key=lambda x: x["updated_at_ts"], reverse=True)
         return result
 
-    def get_session(self, session_id):
+    def get_raw_session(self, session_id):
+        for s in self.sessions:
+            if s["id"] == session_id:
+                return s
+        return None
+
+    def get_session(self, session_id, check_abrupt=False):
         for s in self.sessions:
             if s["id"] == session_id:
                 # If session ended abruptly while user message was pending (e.g. app closed)
                 msgs = s.get("messages", [])
-                if msgs and msgs[-1].get("sender") == "User":
+                if check_abrupt and msgs and msgs[-1].get("sender") == "User":
                     msgs.append({
                         "sender": "AI",
                         "text": "Stopped by user.",
@@ -144,6 +150,26 @@ class HistoryManager:
         session["messages"].append(msg)
         self._save()
         return session_id
+
+    def truncate_session(self, session_id, message_index):
+        for s in self.sessions:
+            if s["id"] == session_id:
+                try:
+                    idx = int(message_index)
+                    msgs = s.get("messages", [])
+                    if 0 <= idx < len(msgs):
+                        s["messages"] = msgs[:idx]
+                        now_str = datetime.datetime.now().strftime("%b %d, %H:%M")
+                        s["timestamp"] = now_str
+                        s["updated_at_ts"] = time.time()
+                        if idx == 0:
+                            s["title"] = "New Conversation"
+                        self._save()
+                        return True
+                except Exception as e:
+                    print(f"[HistoryManager Truncate Error] {e}")
+                return False
+        return False
 
     def delete_session(self, session_id):
         self.sessions = [s for s in self.sessions if s["id"] != session_id]

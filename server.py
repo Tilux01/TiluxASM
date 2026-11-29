@@ -726,6 +726,23 @@ def delete_history_session(session_id):
     brain.clear_history()
     return jsonify({"status": "success"})
 
+@app.route("/api/history/<session_id>/truncate", methods=["POST"])
+def truncate_history_session(session_id):
+    if not verify_request_auth():
+        return jsonify({"error": "Unauthorized"}), 401
+    data = request.get_json(silent=True) or request.form or {}
+    idx = data.get("index") if data.get("index") is not None else data.get("edit_index")
+    if idx is not None:
+        try:
+            success = history_manager.truncate_session(session_id, int(idx))
+            sess = history_manager.get_session(session_id)
+            if sess:
+                brain.load_session_history(sess.get("messages", []))
+            return jsonify({"status": "success" if success else "failed"})
+        except Exception as e:
+            return jsonify({"error": str(e)}), 400
+    return jsonify({"error": "Missing index"}), 400
+
 
 def sync_brain_session(session_id):
     if not session_id:
@@ -748,11 +765,13 @@ def chat():
     if request.is_json:
         user_text = (request.json.get("text") or request.json.get("prompt") or request.json.get("message") or "").strip()
         session_id = request.json.get("session_id")
+        edit_index = request.json.get("edit_index")
         is_voice = str(request.json.get("is_voice", "")).lower() == "true"
         attachments = []
     else:
         user_text = (request.form.get("text") or request.form.get("prompt") or request.form.get("message") or "").strip()
         session_id = request.form.get("session_id")
+        edit_index = request.form.get("edit_index")
         is_voice = str(request.form.get("is_voice", "")).lower() == "true"
         attachments = request.files.getlist("attachments")
         
@@ -762,6 +781,12 @@ def chat():
     from usage_tracker import usage_tracker
     if not usage_tracker.can_generate():
         return jsonify({"error": "You've exhausted your free trial credit ($1.00) or your wallet balance is empty. Please click 'Top Up' to add funds and continue using Tilux ASM."}), 402
+
+    if edit_index is not None and str(edit_index).strip() != "" and session_id:
+        try:
+            history_manager.truncate_session(session_id, int(edit_index))
+        except Exception as e:
+            print(f"[Truncate Edit Error] {e}")
 
     session_id = sync_brain_session(session_id)
         
@@ -1291,6 +1316,13 @@ def handle_remote_prompt(data):
         
     client_sid = request.sid
     
+    edit_index = data.get("edit_index")
+    if edit_index is not None and str(edit_index).strip() != "" and session_id:
+        try:
+            history_manager.truncate_session(session_id, int(edit_index))
+        except Exception as e:
+            print(f"[Remote Truncate Error] {e}")
+
     session_id = sync_brain_session(session_id)
     stop_audio_process()
     brain.abort_flag = False

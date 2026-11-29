@@ -147,13 +147,13 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }
 
-    function addMessage(sender, text, workedFor = null) {
+    function addMessage(sender, text, workedFor = null, rawPrompt = null) {
         const msgDiv = document.createElement('div');
         msgDiv.className = `message ${sender.toLowerCase()}`;
         
         const contentDiv = document.createElement('div');
         contentDiv.className = 'msg-content';
-        contentDiv.innerHTML = text; // allow basic HTML
+        contentDiv.innerHTML = text;
 
         if (workedFor && sender.toLowerCase() === 'ai') {
             const workedDiv = document.createElement('div');
@@ -162,9 +162,128 @@ document.addEventListener('DOMContentLoaded', () => {
             contentDiv.appendChild(workedDiv);
         }
 
-        msgDiv.appendChild(contentDiv);
+        if (sender.toLowerCase() === 'user') {
+            msgDiv.dataset.rawPrompt = rawPrompt || text;
+
+            const wrapper = document.createElement('div');
+            wrapper.className = 'user-msg-wrapper';
+
+            const actionsDiv = document.createElement('div');
+            actionsDiv.className = 'user-msg-actions';
+
+            const editBtn = document.createElement('button');
+            editBtn.className = 'msg-action-btn edit-prompt-btn';
+            editBtn.title = 'Edit prompt';
+            editBtn.innerHTML = '<i class="fa-solid fa-pen"></i>';
+            editBtn.onclick = (e) => {
+                e.stopPropagation();
+                openPromptEditor(msgDiv);
+            };
+
+            const copyBtn = document.createElement('button');
+            copyBtn.className = 'msg-action-btn copy-prompt-btn';
+            copyBtn.title = 'Copy prompt';
+            copyBtn.innerHTML = '<i class="fa-regular fa-copy"></i>';
+            copyBtn.onclick = (e) => {
+                e.stopPropagation();
+                navigator.clipboard.writeText(msgDiv.dataset.rawPrompt || contentDiv.innerText);
+                copyBtn.innerHTML = '<i class="fa-solid fa-check"></i>';
+                setTimeout(() => copyBtn.innerHTML = '<i class="fa-regular fa-copy"></i>', 2000);
+            };
+
+            actionsDiv.appendChild(editBtn);
+            actionsDiv.appendChild(copyBtn);
+
+            wrapper.appendChild(contentDiv);
+            wrapper.appendChild(actionsDiv);
+            msgDiv.appendChild(wrapper);
+
+            const editBox = document.createElement('div');
+            editBox.className = 'msg-edit-box';
+            editBox.style.display = 'none';
+            editBox.innerHTML = `
+                <textarea class="msg-edit-textarea" rows="2"></textarea>
+                <div class="msg-edit-actions">
+                    <button class="msg-edit-btn cancel">Cancel</button>
+                    <button class="msg-edit-btn submit">Update</button>
+                </div>
+            `;
+
+            const textarea = editBox.querySelector('.msg-edit-textarea');
+            const cancelBtn = editBox.querySelector('.msg-edit-btn.cancel');
+            const submitBtn = editBox.querySelector('.msg-edit-btn.submit');
+
+            cancelBtn.onclick = () => {
+                editBox.style.display = 'none';
+                wrapper.style.display = 'flex';
+            };
+
+            textarea.addEventListener('input', () => {
+                textarea.style.height = 'auto';
+                textarea.style.height = Math.min(textarea.scrollHeight, 200) + 'px';
+            });
+
+            textarea.addEventListener('keydown', (ev) => {
+                if (ev.key === 'Enter' && !ev.shiftKey) {
+                    ev.preventDefault();
+                    submitBtn.click();
+                } else if (ev.key === 'Escape') {
+                    cancelBtn.click();
+                }
+            });
+
+            submitBtn.onclick = () => {
+                const newPrompt = textarea.value.trim();
+                if (!newPrompt) return;
+                triggerPromptEdit(msgDiv, newPrompt);
+            };
+
+            msgDiv.appendChild(editBox);
+        } else {
+            msgDiv.appendChild(contentDiv);
+        }
+
         chatHistory.appendChild(msgDiv);
         chatHistory.scrollTop = chatHistory.scrollHeight;
+    }
+
+    function openPromptEditor(msgDiv) {
+        if (isProcessingText) return;
+        const wrapper = msgDiv.querySelector('.user-msg-wrapper');
+        const editBox = msgDiv.querySelector('.msg-edit-box');
+        if (!wrapper || !editBox) return;
+        const textarea = editBox.querySelector('.msg-edit-textarea');
+
+        document.querySelectorAll('.msg-edit-box').forEach(box => {
+            if (box !== editBox && box.style.display !== 'none') {
+                box.style.display = 'none';
+                const parentWrap = box.parentElement.querySelector('.user-msg-wrapper');
+                if (parentWrap) parentWrap.style.display = 'flex';
+            }
+        });
+
+        textarea.value = msgDiv.dataset.rawPrompt || '';
+        wrapper.style.display = 'none';
+        editBox.style.display = 'flex';
+        textarea.style.height = 'auto';
+        textarea.style.height = Math.min(textarea.scrollHeight + 5, 200) + 'px';
+        textarea.focus();
+    }
+
+    async function triggerPromptEdit(msgDiv, newPrompt) {
+        if (isProcessingText) return;
+        const allMsgs = Array.from(chatHistory.querySelectorAll('.message'));
+        const editIndex = allMsgs.indexOf(msgDiv);
+        if (editIndex === -1) return;
+
+        let current = msgDiv;
+        while (current) {
+            const next = current.nextElementSibling;
+            current.remove();
+            current = next;
+        }
+
+        await executePrompt(newPrompt, editIndex, []);
     }
 
     window.scrollToBottom = function(e) {
@@ -320,19 +439,29 @@ document.addEventListener('DOMContentLoaded', () => {
         const text = inputField.value.trim();
         if (!text && selectedFiles.length === 0) return;
 
+        const filesToSend = [...selectedFiles];
+        selectedFiles = [];
+        if (document.getElementById('attachment-preview-container')) {
+            document.getElementById('attachment-preview-container').innerHTML = '';
+        }
+        inputField.value = '';
+
+        await executePrompt(text, null, filesToSend);
+    }
+
+    async function executePrompt(text, editIndex = null, files = []) {
         isProcessingText = true;
         
         const sendIcon = document.getElementById('send-icon');
         if (sendIcon) {
             sendIcon.className = 'fa-solid fa-stop';
-            sendIcon.style.color = '#ef4444'; // Red color for stop
+            sendIcon.style.color = '#ef4444';
         }
 
-        inputField.value = '';
         transitionToChat();
         
         let attachmentHtml = '';
-        selectedFiles.forEach(file => {
+        files.forEach(file => {
             if (file.type.startsWith('image/')) {
                 attachmentHtml += `<img src="${URL.createObjectURL(file)}" style="max-width: 400px; max-height: 300px; object-fit: contain; border-radius: 8px; margin-top: 10px; display: block;">`;
             } else {
@@ -341,7 +470,7 @@ document.addEventListener('DOMContentLoaded', () => {
         });
         
         const finalMessageHtml = text + (attachmentHtml ? `<div style="display: flex; gap: 10px; flex-wrap: wrap;">${attachmentHtml}</div>` : '');
-        addMessage('User', finalMessageHtml);
+        addMessage('User', finalMessageHtml, null, text);
         
         const loadingId = Date.now();
         const aiMessage = createAiMessage(loadingId);
@@ -370,15 +499,12 @@ document.addEventListener('DOMContentLoaded', () => {
             if (currentSessionId) {
                 formData.append('session_id', currentSessionId);
             }
-            selectedFiles.forEach(file => {
+            if (editIndex !== null && editIndex !== undefined) {
+                formData.append('edit_index', editIndex);
+            }
+            files.forEach(file => {
                 formData.append('attachments', file);
             });
-            
-            // clear attachments after sending
-            selectedFiles = [];
-            if (document.getElementById('attachment-preview-container')) {
-                document.getElementById('attachment-preview-container').innerHTML = '';
-            }
 
             const response = await fetch('http://127.0.0.1:8932/api/chat', {
                 method: 'POST',
@@ -885,7 +1011,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 }
                 session.messages.forEach(msg => {
                     if (msg.sender === 'User') {
-                        addMessage('User', msg.text);
+                        addMessage('User', msg.text, null, msg.text);
                     } else {
                         addMessage('AI', formatMarkdownAndProxyImages(msg.text), msg.worked_for);
                     }

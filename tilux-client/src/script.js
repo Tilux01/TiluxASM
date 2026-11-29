@@ -388,7 +388,7 @@ document.addEventListener('DOMContentLoaded', () => {
             contentDiv.style.position = 'relative';
             
             const textDiv = document.createElement('div');
-            textDiv.style.paddingRight = '24px';
+            textDiv.style.paddingRight = sender.toLowerCase() === 'user' ? '56px' : '24px';
             textDiv.innerHTML = text;
             contentDiv.appendChild(textDiv);
 
@@ -399,6 +399,19 @@ document.addEventListener('DOMContentLoaded', () => {
                 contentDiv.appendChild(workedDiv);
             }
             
+            if (sender.toLowerCase() === 'user') {
+                msgDiv.dataset.rawPrompt = text;
+                const editBtn = document.createElement('button');
+                editBtn.className = 'msg-edit-btn-icon';
+                editBtn.title = 'Edit prompt';
+                editBtn.innerHTML = '<i class="fa-solid fa-pen"></i>';
+                editBtn.onclick = (e) => {
+                    e.stopPropagation();
+                    openPromptEditor(msgDiv);
+                };
+                contentDiv.appendChild(editBtn);
+            }
+
             const copyBtn = document.createElement('button');
             copyBtn.className = 'msg-copy-btn';
             copyBtn.innerHTML = '<i class="fa-regular fa-copy"></i>';
@@ -410,10 +423,93 @@ document.addEventListener('DOMContentLoaded', () => {
             contentDiv.appendChild(copyBtn);
             
             msgDiv.appendChild(contentDiv);
+
+            if (sender.toLowerCase() === 'user') {
+                const editBox = document.createElement('div');
+                editBox.className = 'msg-edit-box';
+                editBox.style.display = 'none';
+                editBox.innerHTML = `
+                    <textarea class="msg-edit-textarea" rows="2"></textarea>
+                    <div class="msg-edit-actions">
+                        <button class="msg-edit-btn cancel">Cancel</button>
+                        <button class="msg-edit-btn submit">Update</button>
+                    </div>
+                `;
+                
+                const textarea = editBox.querySelector('.msg-edit-textarea');
+                const cancelBtn = editBox.querySelector('.msg-edit-btn.cancel');
+                const submitBtn = editBox.querySelector('.msg-edit-btn.submit');
+                
+                cancelBtn.onclick = () => {
+                    editBox.style.display = 'none';
+                    contentDiv.style.display = '';
+                };
+                
+                textarea.addEventListener('input', () => {
+                    textarea.style.height = 'auto';
+                    textarea.style.height = Math.min(textarea.scrollHeight, 200) + 'px';
+                });
+                
+                textarea.addEventListener('keydown', (ev) => {
+                    if (ev.key === 'Enter' && !ev.shiftKey) {
+                        ev.preventDefault();
+                        submitBtn.click();
+                    } else if (ev.key === 'Escape') {
+                        cancelBtn.click();
+                    }
+                });
+                
+                submitBtn.onclick = () => {
+                    const newPrompt = textarea.value.trim();
+                    if (!newPrompt) return;
+                    triggerPromptEdit(msgDiv, newPrompt);
+                };
+                
+                msgDiv.appendChild(editBox);
+            }
         }
 
         chatHistory.appendChild(msgDiv);
         smartScrollToBottom(true);
+    }
+
+    function openPromptEditor(msgDiv) {
+        if (isSubmitting || isProcessingText) return;
+        const contentDiv = msgDiv.querySelector('.msg-content');
+        const editBox = msgDiv.querySelector('.msg-edit-box');
+        if (!contentDiv || !editBox) return;
+        const textarea = editBox.querySelector('.msg-edit-textarea');
+
+        document.querySelectorAll('.msg-edit-box').forEach(box => {
+            if (box !== editBox && box.style.display !== 'none') {
+                box.style.display = 'none';
+                const parentContent = box.parentElement.querySelector('.msg-content');
+                if (parentContent) parentContent.style.display = '';
+            }
+        });
+
+        textarea.value = msgDiv.dataset.rawPrompt || '';
+        contentDiv.style.display = 'none';
+        editBox.style.display = 'flex';
+        textarea.style.height = 'auto';
+        textarea.style.height = Math.min(textarea.scrollHeight + 5, 200) + 'px';
+        textarea.focus();
+    }
+
+    async function triggerPromptEdit(msgDiv, newPrompt) {
+        if (isSubmitting || isProcessingText) return;
+        const allMsgs = Array.from(chatHistory.querySelectorAll('.message'));
+        const editIndex = allMsgs.indexOf(msgDiv);
+        if (editIndex === -1) return;
+
+        let current = msgDiv;
+        while (current) {
+            const next = current.nextElementSibling;
+            current.remove();
+            current = next;
+        }
+
+        await sendText(false, newPrompt, editIndex);
     }
 
     window.scrollToBottom = function(e) {
@@ -719,16 +815,18 @@ document.addEventListener('DOMContentLoaded', () => {
         inputField.focus();
     }
 
-    async function sendText(isVoice = false) {
+    async function sendText(isVoice = false, overrideText = null, editIndex = null) {
         if (isSubmitting || isProcessingText) return;
-        const text = inputField.value.trim();
+        const text = overrideText !== null ? overrideText.trim() : inputField.value.trim();
         if (!text && selectedFiles.length === 0) return;
 
         // Synchronously lock and clear input immediately before any async awaits
         isSubmitting = true;
         isProcessingText = true;
-        inputField.value = '';
-        inputField.style.height = 'auto';
+        if (overrideText === null) {
+            inputField.value = '';
+            inputField.style.height = 'auto';
+        }
         inputField.disabled = true;
 
         const sendIcon = document.getElementById('send-icon');
@@ -783,6 +881,9 @@ document.addEventListener('DOMContentLoaded', () => {
             formData.append('text', text);
             if (currentSessionId) {
                 formData.append('session_id', currentSessionId);
+            }
+            if (editIndex !== null && editIndex !== undefined) {
+                formData.append('edit_index', editIndex);
             }
             if (isVoice) {
                 formData.append('is_voice', 'true');
