@@ -128,29 +128,27 @@
         let isSetupMode = false;
 
         try {
-            if (typeof require !== 'undefined') {
-                const { ipcRenderer } = require('electron');
-                ipcRenderer.on('installation-status', (event, text) => {
-                    isSetupMode = true;
-                    // Always show the real-time output text to the user
-                    updateStatusWord(text);
-                    
-                    if (text.includes('Copying AI files')) {
-                        if (progress < 15) progress = 15;
-                    } else if (text.includes('Creating virtual environment')) {
-                        if (progress < 35) progress = 35;
-                    } else if (text.includes('Collecting') || text.includes('Downloading')) {
-                        // Dynamically move between 35% and 85% during pip install
-                        if (progress < 85) progress += 0.5;
-                    } else if (text.includes('audio drivers')) {
-                        if (progress < 85) progress = 85;
-                    } else if (text.includes('Booting AI') || text.includes('Setup complete')) {
-                        progress = 100;
-                    }
-                    
-                    if (fillEl) fillEl.style.width = Math.floor(progress) + '%';
-                    if (percentEl) percentEl.innerText = Math.floor(progress) + '%';
-                });
+            const handleStatus = (text) => {
+                isSetupMode = true;
+                updateStatusWord(text);
+
+                if (text.includes('Copying AI files')) {
+                    if (progress < 15) progress = 15;
+                } else if (text.includes('Creating virtual environment')) {
+                    if (progress < 35) progress = 35;
+                } else if (text.includes('Collecting') || text.includes('Downloading')) {
+                    if (progress < 85) progress += 0.5;
+                } else if (text.includes('audio drivers')) {
+                    if (progress < 85) progress = 85;
+                } else if (text.includes('Booting AI') || text.includes('Setup complete')) {
+                    progress = 100;
+                }
+
+                if (fillEl) fillEl.style.width = Math.floor(progress) + '%';
+                if (percentEl) percentEl.innerText = Math.floor(progress) + '%';
+            };
+            if (window.electronAPI && typeof window.electronAPI.onInstallationStatus === 'function') {
+                window.electronAPI.onInstallationStatus(handleStatus);
             }
         } catch(e) {}
 

@@ -28,10 +28,11 @@ def request_mac_permissions():
     except Exception:
         pass
         
-    # 3. Trigger Microphone popup using SpeechRecognition
+    # 3. Trigger Microphone TCC prompt using sounddevice (PyAudio is not bundled in requirements.txt)
     try:
-        import speech_recognition as sr
-        with sr.Microphone() as source:
+        import sounddevice as sd
+        rate = int(sd.query_devices(kind="input").get("default_samplerate", 16000) or 16000)
+        with sd.InputStream(samplerate=rate, channels=1, dtype="float32"):
             pass
     except Exception:
         pass

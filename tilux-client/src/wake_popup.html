@@ -161,10 +161,13 @@
         <div id="sub-text"></div>
     </div>
     
+    <script src="./socket.io.min.js"></script>
     <script>
         let isDismissed = false;
         let fullMainText = "";
-        let emptyStateCount = 0;
+        let emptySinceTs = 0;
+        let widgetSocket = null;
+        let hasSeenActiveState = false;
 
         function dismissWidget(e) {
             if (e && e.stopPropagation) e.stopPropagation();
@@ -182,6 +185,10 @@
                 fetch('http://127.0.0.1:8932/api/stop', { method: 'POST', keepalive: true }).catch(() => {});
             } catch(err) {}
 
+            try {
+                if (widgetSocket) widgetSocket.disconnect();
+            } catch(err) {}
+
             setTimeout(() => {
                 window.close();
             }, 30);
@@ -195,6 +202,118 @@
             if (e.key === 'Escape') dismissWidget(e);
         });
 
+        function sanitizeProcessText(text, mainLower) {
+            if (!text) return "";
+            const t = text.trim();
+            const tLower = t.toLowerCase();
+
+            // Filter out any meta rule / policy / instruction references
+            if (/\b(?:rule|rules|instruction|prompt|guardrail|policy|guideline|reveal|forbidden|disclose|architecture|mechanic|deepseek|gemini|openai|claude|llm|token)\b/i.test(tLower)) {
+                return "Thinking...";
+            }
+
+            if (tLower.startsWith("analyzing")) return "Thinking...";
+            if (t.startsWith("Running: ") || t.startsWith("Ran: ")) return "Executing action...";
+
+            // Check if text echoes the user's question or command
+            if (mainLower) {
+                const cleanMain = mainLower.replace(/[^a-z0-9\s]/g, '').trim();
+                const cleanT = tLower.replace(/[^a-z0-9\s]/g, '').trim();
+                if (cleanMain.length > 2 && (cleanT.includes(cleanMain) || cleanMain.includes(cleanT))) {
+                    return "Thinking...";
+                }
+                const words = cleanMain.split(/\s+/).filter(w => w.length > 3);
+                let overlap = 0;
+                for (const w of words) {
+                    if (cleanT.includes(w)) overlap++;
+                }
+                if (words.length > 0 && overlap >= Math.min(2, words.length)) {
+                    return "Thinking...";
+                }
+            }
+            return t;
+        }
+
+        function applyWidgetState(data) {
+            if (isDismissed || !data) return;
+            const mainEl = document.getElementById('main-text');
+            const subEl = document.getElementById('sub-text');
+
+            if (!data.main_text && !data.sub_text && !data.is_speaking) {
+                if (!emptySinceTs) emptySinceTs = Date.now();
+                if (hasSeenActiveState && (Date.now() - emptySinceTs) > 800) {
+                    dismissWidget();
+                    return;
+                }
+                if ((Date.now() - emptySinceTs) > 3500) {
+                    dismissWidget();
+                    return;
+                }
+            } else {
+                emptySinceTs = 0;
+                hasSeenActiveState = true;
+            }
+
+            // 1. Text rendering & Speaking synchronization
+            if (data.is_speaking || data.main_text === "Speaking..." || data.reply_text) {
+                const heading = (data.is_speaking || data.main_text === "Speaking...") ? "Speaking..." : (data.main_text || "Tilux");
+                if (mainEl && mainEl.innerText !== heading) {
+                    mainEl.innerText = heading;
+                }
+                if (subEl) {
+                    subEl.innerText = data.reply_text || data.sub_text || "";
+                    subEl.style.color = "#c084fc";
+                }
+            } else if (data.main_text === "Listening..." || data.main_text === "I'm listening...") {
+                if (mainEl && mainEl.innerText !== data.main_text) {
+                    mainEl.innerText = data.main_text;
+                }
+                if (subEl) {
+                    subEl.innerText = "";
+                }
+            } else {
+                // Processing / Thinking / Running Command
+                if (mainEl && data.main_text && data.main_text !== fullMainText) {
+                    fullMainText = data.main_text;
+                    mainEl.innerText = fullMainText;
+                }
+
+                if (subEl) {
+                    const sub = (data.sub_text || "").trim();
+                    const th = (data.thought_text || "").trim();
+                    const cmd = (data.command_text || "").trim();
+                    const mainLower = (data.main_text || "").trim().toLowerCase();
+
+                    let processText = "Thinking...";
+                    if (cmd) {
+                        processText = "Executing action...";
+                    } else if (sub && sub !== "Thinking...") {
+                        const cleanSub = sanitizeProcessText(sub, mainLower);
+                        processText = cleanSub || "Thinking...";
+                    } else if (th) {
+                        const cleanTh = sanitizeProcessText(th, mainLower);
+                        processText = cleanTh ? `Thinking: ${cleanTh}` : "Thinking...";
+                    }
+
+                    subEl.innerText = processText;
+                    subEl.style.color = "#9ca3af";
+                }
+            }
+
+            const orb = document.getElementById('orb');
+            if (orb) {
+                if (data.is_speaking || data.main_text === "Speaking...") {
+                    orb.style.animationDuration = "0.7s";
+                } else if (data.main_text === "Listening..." || data.main_text === "I'm listening...") {
+                    orb.style.animationDuration = "1.8s";
+                } else if (data.main_text === "Transcribing..." || (data.sub_text && (data.sub_text.includes("Thinking") || data.sub_text.includes("Bash:") || data.sub_text.includes("Executing")))) {
+                    orb.style.animationDuration = "0.4s";
+                } else {
+                    orb.style.animationDuration = "2.2s";
+                }
+            }
+        }
+
         let isUpdatingState = false;
         async function updateState() {
             if (isDismissed || isUpdatingState) return;
@@ -202,116 +321,36 @@
             try {
                 const res = await fetch('http://127.0.0.1:8932/api/widget_state');
                 const data = await res.json();
-                const mainEl = document.getElementById('main-text');
-                const subEl = document.getElementById('sub-text');
-
-                if (!data.main_text && !data.sub_text && !data.is_speaking) {
-                    emptyStateCount++;
-                    if (emptyStateCount > 35) {
-                        dismissWidget();
-                        return;
-                    }
-                } else {
-                    emptyStateCount = 0;
-                }
-
-                // 1. Text rendering & Speaking synchronization
-                if (data.is_speaking || data.main_text === "Speaking...") {
-                    if (mainEl && mainEl.innerText !== "Speaking...") {
-                        mainEl.innerText = "Speaking...";
-                    }
-                    if (subEl) {
-                        subEl.innerText = data.reply_text || data.sub_text || "";
-                        subEl.style.color = "#c084fc";
-                    }
-                } else if (data.main_text === "Listening..." || data.main_text === "I'm listening...") {
-                    if (mainEl && mainEl.innerText !== data.main_text) {
-                        mainEl.innerText = data.main_text;
-                    }
-                    if (subEl) {
-                        subEl.innerText = "";
-                    }
-                } else {
-                    // Processing / Thinking / Running Command
-                    if (mainEl && data.main_text && data.main_text !== fullMainText) {
-                        fullMainText = data.main_text;
-                        mainEl.innerText = fullMainText;
-                    }
-
-                    if (subEl) {
-                        const sub = (data.sub_text || "").trim();
-                        const th = (data.thought_text || "").trim();
-                        const cmd = (data.command_text || "").trim();
-                        const mainLower = (data.main_text || "").trim().toLowerCase();
-
-                        // Clean process status: NEVER echo rules, restrictions, or user's question
-                        function sanitizeProcess(text) {
-                            if (!text) return "";
-                            let t = text.trim();
-                            const tLower = t.toLowerCase();
-
-                            // Filter out any meta rule / policy / instruction references
-                            if (/\b(?:rule|rules|instruction|prompt|guardrail|policy|guideline|reveal|forbidden|disclose|architecture|mechanic|deepseek|gemini|openai|claude|llm|token)\b/i.test(tLower)) {
-                                return "Thinking...";
-                            }
-
-                            if (tLower.startsWith("analyzing")) return "Thinking...";
-                            if (t.startsWith("Running: ") || t.startsWith("Ran: ")) return "Executing action...";
-
-                            // Check if text echoes the user's question or command
-                            if (mainLower) {
-                                const cleanMain = mainLower.replace(/[^a-z0-9\s]/g, '').trim();
-                                const cleanT = t.toLowerCase().replace(/[^a-z0-9\s]/g, '').trim();
-                                if (cleanMain.length > 2 && (cleanT.includes(cleanMain) || cleanMain.includes(cleanT))) {
-                                    return "Thinking...";
-                                }
-                                const words = cleanMain.split(/\s+/).filter(w => w.length > 3);
-                                let overlap = 0;
-                                for (const w of words) {
-                                    if (cleanT.includes(w)) overlap++;
-                                }
-                                if (words.length > 0 && overlap >= Math.min(2, words.length)) {
-                                    return "Thinking...";
-                                }
-                            }
-                            return t;
-                        }
-
-                        let processText = "Thinking...";
-                        if (cmd) {
-                            processText = "Executing action...";
-                        } else if (sub && sub !== "Thinking...") {
-                            const cleanSub = sanitizeProcess(sub);
-                            processText = cleanSub || "Thinking...";
-                        } else if (th) {
-                            const cleanTh = sanitizeProcess(th);
-                            processText = cleanTh ? `Thinking: ${cleanTh}` : "Thinking...";
-                        }
-
-                        subEl.innerText = processText;
-                        subEl.style.color = "#9ca3af";
-                    }
-                }
-
-                const orb = document.getElementById('orb');
-                if (orb) {
-                    if (data.is_speaking || data.main_text === "Speaking...") {
-                        orb.style.animationDuration = "0.7s";
-                    } else if (data.main_text === "Listening..." || data.main_text === "I'm listening...") {
-                        orb.style.animationDuration = "1.8s";
-                    } else if (data.main_text === "Transcribing..." || (data.sub_text && (data.sub_text.includes("Thinking") || data.sub_text.includes("Bash:") || data.sub_text.includes("Executing")))) {
-                        orb.style.animationDuration = "0.4s";
-                    } else {
-                        orb.style.animationDuration = "2.2s";
-                    }
-                }
+                applyWidgetState(data);
             } catch(e) {
             } finally {
                 isUpdatingState = false;
             }
         }
 
-        setInterval(updateState, 100);
+        function initWidgetPush() {
+            if (typeof io !== 'function') return;
+            try {
+                widgetSocket = io('http://127.0.0.1:8932', {
+                    transports: ['websocket', 'polling'],
+                    reconnection: true
+                });
+                widgetSocket.on('connect', () => {
+                    widgetSocket.emit('get_widget_state');
+                });
+                widgetSocket.on('widget_state_update', (data) => {
+                    applyWidgetState(data);
+                });
+            } catch (e) {}
+        }
+
+        initWidgetPush();
+        // Low-frequency fallback sync only if push socket disconnects
+        setInterval(() => {
+            if (!widgetSocket || !widgetSocket.connected) {
+                updateState();
+            }
+        }, 2000);
         updateState();
     </script>
 </body>

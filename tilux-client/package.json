@@ -1,24 +1,27 @@
 {
   "name": "tilux-client",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Tilux AI Assistant",
-  "author": "Tilux <tilux@example.com>",
-  "homepage": "https://example.com/tilux",
+  "author": "Tilux",
+  "homepage": "https://github.com/Tilux01/TiluxASM",
   "main": "main.js",
   "scripts": {
     "start": "electron .",
     "dist": "electron-builder --publish never",
     "build:linux": "electron-builder --linux --publish never",
     "build:win": "electron-builder --win --publish never",
-    "build:mac": "electron-builder --mac --publish never"
+    "build:mac": "electron-builder --mac --publish never",
+    "build:mac:arm64": "electron-builder --mac --arm64 --publish never",
+    "build:mac:x64": "electron-builder --mac --x64 --publish never"
   },
   "build": {
     "appId": "com.tilux.asm",
     "productName": "Tilux",
     "executableName": "Tilux",
     "publish": {
-      "provider": "generic",
-      "url": "https://example.com/downloads"
+      "provider": "github",
+      "owner": "Tilux01",
+      "repo": "TiluxASM"
     },
     "directories": {
       "buildResources": "build"
@@ -55,12 +58,21 @@
       "icon": "build/icon.png",
       "category": "Utility"
     },
+    "deb": {
+      "depends": [
+        "libportaudio2",
+        "libasound2",
+        "xdotool",
+        "scrot",
+        "wmctrl"
+      ]
+    },
     "win": {
       "target": [
         "nsis"
       ],
       "icon": "build/icon.ico",
-      "requestedExecutionLevel": "highestAvailable"
+      "requestedExecutionLevel": "asInvoker"
     },
     "nsis": {
       "oneClick": false,
@@ -74,10 +86,18 @@
       "include": "build/installer.nsh"
     },
     "mac": {
-      "target": "dmg",
+      "target": [
+        "dmg",
+        "zip"
+      ],
+      "artifactName": "${productName}-${version}-${arch}.${ext}",
       "icon": "build/icon.png",
       "category": "public.app-category.utilities",
+      "hardenedRuntime": true,
+      "entitlements": "build/entitlements.mac.plist",
+      "entitlementsInherit": "build/entitlements.mac.plist",
       "extendInfo": {
+        "LSMinimumSystemVersion": "12.0",
         "NSMicrophoneUsageDescription": "Tilux needs microphone access for hands-free voice assistant and offline wake word listening.",
         "NSScreenCaptureUsageDescription": "Tilux needs screen recording access to assist with desktop automation.",
         "NSAppleEventsUsageDescription": "Tilux needs automation access to control apps and media on your Mac."

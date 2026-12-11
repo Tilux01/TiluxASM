@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import {
   StyleSheet, Text, View, TextInput, TouchableOpacity, FlatList,
   SafeAreaView, StatusBar, ActivityIndicator, Alert, Modal, Platform,
-  KeyboardAvoidingView, ScrollView, Keyboard
+  KeyboardAvoidingView, ScrollView, Keyboard, Image, Linking
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { CameraView, useCameraPermissions } from 'expo-camera';
@@ -17,25 +17,62 @@ export default function App() {
   const [prompt, setPrompt] = useState('');
   const [messages, setMessages] = useState([]);
   const [loading, setLoading] = useState(false);
+  const [streamingReply, setStreamingReply] = useState('');
+  const [statusDetail, setStatusDetail] = useState('Tilux is processing on PC...');
+  const [sessionId, setSessionId] = useState(null);
   const [showScanner, setShowScanner] = useState(false);
 
   const socketRef = useRef(null);
   const scanLock = useRef(false);
   const listRef = useRef(null);
+  const sessionIdRef = useRef(null);
+  const tokenRef = useRef('');
+  const serverUrlRef = useRef('');
+  const hostIdRef = useRef('');
   const [permission, requestPermission] = useCameraPermissions();
 
   useEffect(() => {
     loadSavedConnection();
   }, []);
 
+  const resolveHostFromFirebase = async (hostId) => {
+    const cleanId = (hostId || '').trim();
+    if (!cleanId) return null;
+    try {
+      const resp = await fetch(`https://tiluxasm-default-rtdb.firebaseio.com/hosts/${encodeURIComponent(cleanId)}.json`);
+      if (!resp.ok) return null;
+      const hData = await resp.json();
+      if (!hData || typeof hData !== 'object') return null;
+      return {
+        url: hData.tunnel_url || hData.local_url || '',
+        localUrl: hData.local_url || '',
+        pcName: hData.pc_name || ''
+      };
+    } catch (_) {
+      return null;
+    }
+  };
+
   const loadSavedConnection = async () => {
     try {
       const savedUrl = await AsyncStorage.getItem('tilux_url');
       const savedToken = await AsyncStorage.getItem('tilux_token');
-      if (savedUrl && savedToken) {
-        setServerUrl(savedUrl);
+      const savedHostId = await AsyncStorage.getItem('tilux_host_id');
+      if (savedHostId) hostIdRef.current = savedHostId;
+
+      if (savedToken && (savedUrl || savedHostId)) {
         setToken(savedToken);
-        connectSocket(savedUrl, savedToken);
+        tokenRef.current = savedToken;
+        let resolvedUrl = savedUrl || '';
+        if (savedHostId) {
+          const fresh = await resolveHostFromFirebase(savedHostId);
+          if (fresh && fresh.url) resolvedUrl = fresh.url;
+          if (fresh && fresh.pcName) setPcName(fresh.pcName);
+        }
+        if (resolvedUrl) {
+          setServerUrl(resolvedUrl);
+          connectSocket(resolvedUrl, savedToken, savedHostId || '');
+        }
       }
     } catch (e) {
       console.log('Failed to load connection', e);
@@ -54,30 +91,55 @@ export default function App() {
     return (isHttps ? 'https://' : 'http://') + clean;
   };
 
-  const connectSocket = (url, connToken) => {
-    if (socketRef.current) socketRef.current.disconnect();
+  const connectSocket = (url, connToken, explicitHostId = '') => {
+    if (socketRef.current) {
+      try {
+        socketRef.current.removeAllListeners();
+        socketRef.current.disconnect();
+      } catch (_) {}
+    }
 
     const targetUrl = normalizeUrl(url);
     setServerUrl(targetUrl);
+    serverUrlRef.current = targetUrl;
+    tokenRef.current = connToken;
+    if (explicitHostId) hostIdRef.current = explicitHostId;
 
     const socket = io(targetUrl, {
       transports: ['polling', 'websocket'],
       reconnection: true,
-      reconnectionAttempts: 10,
-      timeout: 10000
+      reconnectionAttempts: Infinity,
+      reconnectionDelay: 1000,
+      reconnectionDelayMax: 4000,
+      timeout: 12000
     });
     socketRef.current = socket;
 
+    let errCount = 0;
     socket.on('connect', () => {
+      errCount = 0;
       setStatusText('Connecting...');
       socket.emit('pair_device', { token: connToken });
     });
-    socket.on('connect_error', () => setStatusText('Connection Error'));
+    socket.on('connect_error', async () => {
+      errCount++;
+      setStatusText('Reconnecting...');
+      if (errCount % 3 === 2 && hostIdRef.current) {
+        const fresh = await resolveHostFromFirebase(hostIdRef.current);
+        if (fresh && fresh.url && normalizeUrl(fresh.url) !== targetUrl) {
+          connectSocket(fresh.url, connToken, hostIdRef.current);
+        }
+      }
+    });
     socket.on('paired', (data) => {
       if (data.status === 'success') {
         setPaired(true);
         setStatusText('Connected: ' + (data.pc_name || 'Tilux-PC'));
         setPcName(data.pc_name || 'Tilux-PC');
+        if (data.host_id) {
+          hostIdRef.current = data.host_id;
+          AsyncStorage.setItem('tilux_host_id', data.host_id);
+        }
         AsyncStorage.setItem('tilux_url', targetUrl);
         AsyncStorage.setItem('tilux_token', connToken);
       } else {
@@ -85,10 +147,48 @@ export default function App() {
         setStatusText('Unauthorized');
       }
     });
-    socket.on('agent_status', () => setLoading(true));
+    socket.on('agent_status', (data) => {
+      setLoading(true);
+      if (data && data.status) {
+        setStatusDetail(String(data.status).slice(0, 80));
+      }
+    });
+    socket.on('agent_events', (data) => {
+      if (!data) return;
+      if (data.session_id && sessionIdRef.current && data.session_id !== sessionIdRef.current) return;
+      if (data.status) {
+        setStatusDetail(String(data.status).slice(0, 80));
+      } else if (Array.isArray(data.events) && data.events.length > 0) {
+        const lastEv = data.events[data.events.length - 1];
+        if (lastEv && lastEv.content) {
+          setStatusDetail(String(lastEv.content).slice(0, 80));
+        }
+      }
+    });
+    socket.on('agent_token', (data) => {
+      if (!data || typeof data.text !== 'string') return;
+      if (data.session_id && sessionIdRef.current && data.session_id !== sessionIdRef.current) return;
+      setLoading(true);
+      setStreamingReply(data.text);
+    });
     socket.on('agent_reply', (data) => {
+      if (data && data.session_id && sessionIdRef.current && data.session_id !== sessionIdRef.current) return;
       setLoading(false);
-      if (data.reply) setMessages(prev => [...prev, { id: Date.now().toString(), sender: 'ai', text: data.reply, worked_for: data.worked_for }]);
+      setStreamingReply('');
+      setStatusDetail('Tilux is processing on PC...');
+      if (data && data.session_id) {
+        sessionIdRef.current = data.session_id;
+        setSessionId(data.session_id);
+      }
+      if (data && data.reply) {
+        setMessages(prev => [...prev, { id: Date.now().toString(), sender: 'ai', text: data.reply, worked_for: data.worked_for }]);
+      }
+    });
+    socket.on('error', (err) => {
+      setLoading(false);
+      setStreamingReply('');
+      setStatusDetail('Tilux is processing on PC...');
+      Alert.alert('Gateway Error', (err && err.message) ? err.message : 'Unable to process remote request.');
     });
     socket.on('disconnect', () => {
       setStatusText('Disconnected');
@@ -96,13 +196,27 @@ export default function App() {
     });
   };
 
-  const handleManualPair = () => {
+  const handleManualPair = async () => {
     Keyboard.dismiss();
-    if (!serverUrl || !token) {
-      Alert.alert('Error', 'Please enter PC Server URL and Pairing Token.');
+    const rawTarget = (serverUrl || '').trim();
+    if (!rawTarget || !token) {
+      Alert.alert('Error', 'Please enter PC Server URL (or Host ID) and Pairing Token.');
       return;
     }
-    const fixedUrl = normalizeUrl(serverUrl);
+    if (rawTarget.startsWith('tilux_host_')) {
+      setStatusText('Looking up PC...');
+      const fresh = await resolveHostFromFirebase(rawTarget);
+      if (fresh && fresh.url) {
+        hostIdRef.current = rawTarget;
+        if (fresh.pcName) setPcName(fresh.pcName);
+        connectSocket(fresh.url, token, rawTarget);
+        return;
+      }
+      Alert.alert('Host Offline', 'Could not resolve an online URL for that Host ID.');
+      setStatusText('Disconnected');
+      return;
+    }
+    const fixedUrl = normalizeUrl(rawTarget);
     setServerUrl(fixedUrl);
     connectSocket(fixedUrl, token);
   };
@@ -129,10 +243,11 @@ export default function App() {
   const handleBarcodeScanned = async ({ data }) => {
     if (scanLock.current) return;
     scanLock.current = true;
-    let url = '', tok = '', name = '', hostId = '';
+    let url = '', tok = '', name = '', hostId = '', localUrl = '';
     try {
       const obj = JSON.parse(data);
       url = obj.url || obj.server || obj.serverUrl || '';
+      localUrl = obj.local_url || '';
       tok = obj.token || obj.pair_token || obj.pairToken || '';
       name = obj.pc_name || obj.pcName || '';
       hostId = obj.host_id || obj.hostId || '';
@@ -147,25 +262,21 @@ export default function App() {
     setShowScanner(false);
 
     if (hostId && (!url || url.startsWith('http://'))) {
-      try {
-        const resp = await fetch(`https://tiluxasm-default-rtdb.firebaseio.com/hosts/${hostId}.json`);
-        if (resp.ok) {
-          const hData = await resp.json();
-          if (hData) {
-            if (hData.tunnel_url) url = hData.tunnel_url;
-            else if (hData.local_url && !url) url = hData.local_url;
-            if (hData.pair_token && !tok) tok = hData.pair_token;
-            if (hData.pc_name && !name) name = hData.pc_name;
-          }
-        }
-      } catch (_) {}
+      const fresh = await resolveHostFromFirebase(hostId);
+      if (fresh) {
+        if (fresh.url) url = fresh.url;
+        if (fresh.localUrl && !localUrl) localUrl = fresh.localUrl;
+        if (fresh.pcName && !name) name = fresh.pcName;
+      }
     }
+    if (!url && localUrl) url = localUrl;
 
     if (url && tok) {
       if (name) setPcName(name);
+      if (hostId) hostIdRef.current = hostId;
       setServerUrl(url);
       setToken(tok);
-      setTimeout(() => connectSocket(url, tok), 300);
+      setTimeout(() => connectSocket(url, tok, hostId), 300);
     } else if (url) {
       setServerUrl(url);
       Alert.alert('URL Scanned', 'Got the PC address but no token. Enter the Pair Token and tap Connect.');
@@ -180,16 +291,149 @@ export default function App() {
     const userText = prompt.trim();
     setMessages(prev => [...prev, { id: Date.now().toString(), sender: 'user', text: userText }]);
     setPrompt('');
+    setStreamingReply('');
+    setStatusDetail('Sending to PC...');
     setLoading(true);
-    socketRef.current.emit('send_prompt', { text: userText, token: token });
+    socketRef.current.emit('send_prompt', { text: userText, token: tokenRef.current || token, session_id: sessionIdRef.current || sessionId });
+  };
+
+  const stopTask = () => {
+    if (!socketRef.current) return;
+    socketRef.current.emit('stop_task', { token: tokenRef.current || token, session_id: sessionIdRef.current || sessionId });
+    setStreamingReply('');
+    setStatusDetail('Stopping task...');
+    setLoading(false);
   };
 
   const disconnect = () => {
-    if (socketRef.current) socketRef.current.disconnect();
-    AsyncStorage.multiRemove(['tilux_url', 'tilux_token']);
+    if (socketRef.current) {
+      try {
+        socketRef.current.removeAllListeners();
+        socketRef.current.disconnect();
+      } catch (_) {}
+    }
+    AsyncStorage.multiRemove(['tilux_url', 'tilux_token', 'tilux_host_id']);
     setPaired(false);
+    sessionIdRef.current = null;
+    tokenRef.current = '';
+    serverUrlRef.current = '';
+    hostIdRef.current = '';
+    setSessionId(null);
+    setStreamingReply('');
+    setLoading(false);
     setMessages([]);
     setStatusText('Disconnected');
+  };
+
+  const resolveMediaUrl = (rawPath) => {
+    const clean = (rawPath || '').trim();
+    if (!clean) return '';
+    if (/^https?:\/\//i.test(clean)) return clean;
+    const base = (serverUrlRef.current || serverUrl || '').replace(/\/+$/, '');
+    if (!base) return clean;
+    if (clean.startsWith('/api/file')) return `${base}${clean}`;
+    const tok = encodeURIComponent(tokenRef.current || token || '');
+    return `${base}/api/file?path=${encodeURIComponent(clean)}${tok ? `&token=${tok}` : ''}`;
+  };
+
+  const renderInlineText = (lineText, keyPrefix) => {
+    const parts = [];
+    const inlineRegex = /(\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\(https?:\/\/[^)]+\)|https?:\/\/[^\s)]+)/g;
+    let lastIdx = 0;
+    let match;
+    let idx = 0;
+    while ((match = inlineRegex.exec(lineText)) !== null) {
+      if (match.index > lastIdx) {
+        parts.push(lineText.slice(lastIdx, match.index));
+      }
+      const tokenStr = match[0];
+      if (tokenStr.startsWith('**') && tokenStr.endsWith('**')) {
+        parts.push(<Text key={`${keyPrefix}-b-${idx++}`} style={styles.boldText}>{tokenStr.slice(2, -2)}</Text>);
+      } else if (tokenStr.startsWith('`') && tokenStr.endsWith('`')) {
+        parts.push(<Text key={`${keyPrefix}-c-${idx++}`} style={styles.inlineCode}>{tokenStr.slice(1, -1)}</Text>);
+      } else if (tokenStr.startsWith('[')) {
+        const mdLink = tokenStr.match(/^\[([^\]]+)\]\((https?:\/\/[^)]+)\)$/);
+        if (mdLink) {
+          parts.push(
+            <Text key={`${keyPrefix}-l-${idx++}`} style={styles.linkText} onPress={() => Linking.openURL(mdLink[2])}>
+              {mdLink[1]}
+            </Text>
+          );
+        } else {
+          parts.push(tokenStr);
+        }
+      } else {
+        parts.push(
+          <Text key={`${keyPrefix}-u-${idx++}`} style={styles.linkText} onPress={() => Linking.openURL(tokenStr)}>
+            {tokenStr}
+          </Text>
+        );
+      }
+      lastIdx = match.index + tokenStr.length;
+    }
+    if (lastIdx < lineText.length) {
+      parts.push(lineText.slice(lastIdx));
+    }
+    return parts;
+  };
+
+  const renderFormattedMessage = (rawText, isUser) => {
+    const textVal = String(rawText || '');
+    if (isUser) {
+      return <Text style={styles.bubbleText} selectable>{textVal}</Text>;
+    }
+    const segments = textVal.split(/(```[\s\S]*?```)/g);
+    const activeBaseTok = tokenRef.current || token || '';
+    const imgHeaders = activeBaseTok ? { 'X-Pair-Token': activeBaseTok } : undefined;
+
+    return (
+      <View>
+        {segments.map((seg, segIdx) => {
+          if (!seg) return null;
+          if (seg.startsWith('```') && seg.endsWith('```')) {
+            const inner = seg.replace(/^```[^\n]*\n?/, '').replace(/\n?```$/, '');
+            return (
+              <View key={`code-${segIdx}`} style={styles.codeBlock}>
+                <Text style={styles.codeBlockText} selectable>{inner}</Text>
+              </View>
+            );
+          }
+          const lines = seg.split('\n');
+          return lines.map((line, lineIdx) => {
+            const imgMatch = line.trim().match(/^!\[([^\]]*)\]\(([^)]+)\)$/);
+            if (imgMatch) {
+              const uri = resolveMediaUrl(imgMatch[2]);
+              if (uri) {
+                return (
+                  <Image
+                    key={`img-${segIdx}-${lineIdx}`}
+                    source={{ uri, headers: imgHeaders }}
+                    style={styles.inlineImage}
+                    resizeMode="cover"
+                  />
+                );
+              }
+            }
+            const headingMatch = line.match(/^(#{1,3})\s+(.*)$/);
+            if (headingMatch) {
+              return (
+                <Text key={`h-${segIdx}-${lineIdx}`} style={styles.headingText} selectable>
+                  {renderInlineText(headingMatch[2], `h-${segIdx}-${lineIdx}`)}
+                </Text>
+              );
+            }
+            if (!line.trim()) {
+              return <View key={`sp-${segIdx}-${lineIdx}`} style={{ height: 6 }} />;
+            }
+            return (
+              <Text key={`p-${segIdx}-${lineIdx}`} style={styles.bubbleText} selectable>
+                {renderInlineText(line, `p-${segIdx}-${lineIdx}`)}
+              </Text>
+            );
+          });
+        })}
+      </View>
+    );
   };
 
   return (
@@ -251,7 +495,7 @@ export default function App() {
               <Text style={styles.label}>PAIRING TOKEN</Text>
               <TextInput
                 style={styles.input}
-                placeholder="pair_tilux_xxxxxxxx"
+                placeholder="tilux_pair_xxxxxxxx"
                 placeholderTextColor="#64748B"
                 value={token}
                 onChangeText={setToken}
@@ -274,7 +518,7 @@ export default function App() {
               onContentSizeChange={() => listRef.current && listRef.current.scrollToEnd({ animated: true })}
               renderItem={({ item }) => (
                 <View style={[styles.bubble, item.sender === 'user' ? styles.userBubble : styles.aiBubble]}>
-                  <Text style={styles.bubbleText}>{item.text}</Text>
+                  {renderFormattedMessage(item.text, item.sender === 'user')}
                   {item.worked_for ? (
                     <View style={styles.workedForBadge}>
                       <Text style={styles.workedForText}>⏱ Worked for {item.worked_for}</Text>
@@ -282,10 +526,19 @@ export default function App() {
                   ) : null}
                 </View>
               )}
+              ListFooterComponent={
+                streamingReply ? (
+                  <View style={[styles.bubble, styles.aiBubble]}>
+                    {renderFormattedMessage(streamingReply, false)}
+                  </View>
+                ) : null
+              }
               ListEmptyComponent={
-                <Text style={styles.emptyText}>
-                  Connected to {pcName}. Ask Tilux to control this PC.
-                </Text>
+                streamingReply ? null : (
+                  <Text style={styles.emptyText}>
+                    Connected to {pcName}. Ask Tilux to control this PC.
+                  </Text>
+                )
               }
               contentContainerStyle={styles.messageList}
             />
@@ -293,7 +546,10 @@ export default function App() {
             {loading && (
               <View style={styles.loadingRow}>
                 <ActivityIndicator size="small" color="#00F2FE" />
-                <Text style={styles.loadingText}>Tilux is processing on PC...</Text>
+                <Text style={styles.loadingText} numberOfLines={1}>{statusDetail}</Text>
+                <TouchableOpacity style={styles.stopChipButton} onPress={stopTask}>
+                  <Text style={styles.stopChipText}>Stop</Text>
+                </TouchableOpacity>
               </View>
             )}
 
@@ -304,14 +560,17 @@ export default function App() {
                 placeholderTextColor="#64748B"
                 value={prompt}
                 onChangeText={setPrompt}
-                onSubmitEditing={sendPrompt}
-                multiline={false}
-                returnKeyType="send"
-                blurOnSubmit={false}
+                multiline={true}
               />
-              <TouchableOpacity style={styles.sendButton} onPress={sendPrompt}>
-                <Text style={styles.sendButtonText}>&gt;</Text>
-              </TouchableOpacity>
+              {loading ? (
+                <TouchableOpacity style={[styles.sendButton, styles.stopButton]} onPress={stopTask}>
+                  <Text style={styles.stopButtonText}>■</Text>
+                </TouchableOpacity>
+              ) : (
+                <TouchableOpacity style={styles.sendButton} onPress={sendPrompt}>
+                  <Text style={styles.sendButtonText}>&gt;</Text>
+                </TouchableOpacity>
+              )}
             </View>
 
             <TouchableOpacity onPress={disconnect} style={styles.disconnectRow}>
@@ -389,19 +648,30 @@ const styles = StyleSheet.create({
   userBubble: { alignSelf: 'flex-end', backgroundColor: '#0284C7', borderBottomRightRadius: 4 },
   aiBubble: { alignSelf: 'flex-start', backgroundColor: '#1E293B', borderWidth: 1, borderColor: '#334155', borderBottomLeftRadius: 4 },
   bubbleText: { color: '#FFFFFF', fontSize: 14, lineHeight: 20 },
-  loadingRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', paddingVertical: 8 },
-  loadingText: { color: '#00F2FE', fontSize: 12, marginLeft: 8 },
+  headingText: { color: '#FFFFFF', fontSize: 15, fontWeight: '700', lineHeight: 22, marginTop: 4, marginBottom: 2 },
+  boldText: { fontWeight: '700', color: '#FFFFFF' },
+  inlineCode: { fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace', backgroundColor: 'rgba(15,23,42,0.85)', color: '#67E8F9', paddingHorizontal: 4, borderRadius: 4, fontSize: 13 },
+  codeBlock: { backgroundColor: '#0B0E14', borderWidth: 1, borderColor: '#334155', borderRadius: 10, padding: 10, marginVertical: 6 },
+  codeBlockText: { fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace', color: '#E2E8F0', fontSize: 12, lineHeight: 18 },
+  linkText: { color: '#38BDF8', textDecorationLine: 'underline' },
+  inlineImage: { width: 220, height: 150, borderRadius: 10, marginVertical: 6, backgroundColor: '#0F172A' },
+  loadingRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', paddingVertical: 8, paddingHorizontal: 14 },
+  loadingText: { color: '#00F2FE', fontSize: 12, marginLeft: 8, flexShrink: 1 },
+  stopChipButton: { marginLeft: 10, backgroundColor: 'rgba(239,68,68,0.18)', borderWidth: 1, borderColor: 'rgba(239,68,68,0.5)', paddingHorizontal: 10, paddingVertical: 4, borderRadius: 12 },
+  stopChipText: { color: '#FCA5A5', fontSize: 11, fontWeight: '700' },
 
   inputDock: {
-    flexDirection: 'row', alignItems: 'center', paddingHorizontal: 12, paddingTop: 10, paddingBottom: 10,
+    flexDirection: 'row', alignItems: 'flex-end', paddingHorizontal: 12, paddingTop: 10, paddingBottom: 10,
     borderTopWidth: 1, borderTopColor: '#1E293B', backgroundColor: '#0B0E14',
   },
   chatInput: {
-    flex: 1, backgroundColor: '#1E293B', borderRadius: 24, paddingHorizontal: 18, paddingVertical: 12,
-    color: '#FFFFFF', fontSize: 14, marginRight: 10, borderWidth: 1, borderColor: '#334155',
+    flex: 1, backgroundColor: '#1E293B', borderRadius: 22, paddingHorizontal: 16, paddingVertical: 11,
+    color: '#FFFFFF', fontSize: 14, marginRight: 10, borderWidth: 1, borderColor: '#334155', maxHeight: 110,
   },
   sendButton: { width: 46, height: 46, borderRadius: 23, backgroundColor: '#00F2FE', alignItems: 'center', justifyContent: 'center' },
+  stopButton: { backgroundColor: '#EF4444' },
   sendButtonText: { color: '#0B0E14', fontSize: 18, fontWeight: 'bold' },
+  stopButtonText: { color: '#FFFFFF', fontSize: 14, fontWeight: 'bold' },
   disconnectRow: { alignItems: 'center', paddingBottom: 8 },
   disconnectText: { color: '#64748B', fontSize: 12, textDecorationLine: 'underline' },
 

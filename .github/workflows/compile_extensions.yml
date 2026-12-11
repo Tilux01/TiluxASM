@@ -11,14 +11,37 @@ permissions:
   contents: write
 
 jobs:
+  smoke-checks:
+    name: Pre-Build Syntax & Config Checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Verify Python, JS, JSON & Workflow Schemas
+        shell: bash
+        run: |
+          python -m py_compile server.py brain.py actions.py sfdcr.py voice.py wake_word.py usage_tracker.py cloud_bridge.py vault.py tunnel_manager.py mac_permissions.py os_protocols.py restart_server.py autostart.py history_manager.py executors/browser_executor.py
+          node --check tilux-client/src/script.js tilux-client/main.js tilux-client/preload.js tilux-client/mailer.js static/script.js
+          if [ -f tilux_mobile_web/script.js ]; then node --check tilux_mobile_web/script.js; fi
+          python -c "import json, plistlib; json.load(open('tilux-client/package.json')); json.load(open('database.rules.json')); plistlib.load(open('tilux-client/build/entitlements.mac.plist', 'rb'))"
+
   build-extensions:
     name: Build on ${{ matrix.os }}
+    needs: smoke-checks
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        # This tells GitHub to spin up Windows, Mac, and Linux machines!
-        os: [windows-latest, macos-latest, ubuntu-latest]
+        # Build native installers for Windows x64, Apple Silicon (arm64), Intel Mac (x64), and Linux amd64
+        os: [windows-latest, macos-latest, macos-15-intel, ubuntu-latest]
 
     steps:
       - name: Checkout Code
@@ -32,12 +55,15 @@ jobs:
       - name: Compile Extensions (Python 3.11)
         shell: bash
         run: |
+          if [ "$(uname -s)" = "Darwin" ]; then
+            export MACOSX_DEPLOYMENT_TARGET="12.0"
+          fi
           python -m pip install --upgrade pip nuitka
           pip install -r requirements.txt || true
           for mod in brain.py sfdcr.py vault.py credentials.py actions.py cloud_bridge.py usage_tracker.py reflex_router.py os_protocols.py os_protocol.py mac_permissions.py executors/file_executor.py executors/media_executor.py executors/messaging_executor.py executors/browser_executor.py; do
             if [ -f "$mod" ]; then
               out_dir="$(dirname "$mod")"
-              python -m nuitka --module "$mod" --enable-plugin=anti-bloat --output-dir="$out_dir" || true
+              python -m nuitka --module "$mod" --enable-plugin=anti-bloat --output-dir="$out_dir"
             fi
           done
 
@@ -174,7 +200,8 @@ jobs:
                               print(f"[CI Dist Build] Purged {base}{ext_to_purge} because compiled binary {f} is present.")
 
           if missing_binaries:
-              print(f"[CI Dist Build] Warning: The following modules did not produce a binary: {missing_binaries}")
+              print(f"[CI Dist Build] ERROR: The following modules did not produce a binary: {missing_binaries}")
+              sys.exit(1)
 
           # Purge any leaked test files, rules, unused files or personal data from the bundle
           banned_items = [
@@ -244,25 +271,40 @@ jobs:
           # Install dependencies into standalone runtime
           ./tilux_engine_dist/runtime/bin/python3 -m pip install -r requirements.txt --prefer-binary
 
+          # Bundle libportaudio2 shared library so AppImage/standalone runs wake word & voice without system dev packages
+          sudo apt-get update && sudo apt-get install -y libportaudio2 || true
+          mkdir -p tilux_engine_dist/runtime/lib
+          cp -P /usr/lib/x86_64-linux-gnu/libportaudio.so.2* tilux_engine_dist/runtime/lib/ 2>/dev/null || true
+          ln -sf libportaudio.so.2 tilux_engine_dist/runtime/lib/libportaudio.so 2>/dev/null || true
+
           # Pre-bundle official cloudflared binary
           curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o tilux_engine_dist/cloudflared
           chmod +x tilux_engine_dist/cloudflared
           chmod +x tilux_engine_dist/runtime/bin/* || true
 
       - name: Download & Bundle Standalone Python Runtime (macOS)
-        if: matrix.os == 'macos-latest'
+        if: runner.os == 'macOS'
         shell: bash
         run: |
+          export MACOSX_DEPLOYMENT_TARGET="12.0"
           mkdir -p tilux_engine_dist/runtime
-          curl -fsSL "https://github.com/astral-sh/python-build-standalone/releases/download/20240415/cpython-3.11.9+20240415-aarch64-apple-darwin-install_only.tar.gz" -o python_mac.tar.gz
+          ARCH="$(uname -m)"
+          if [ "$ARCH" = "arm64" ] || [ "$ARCH" = "aarch64" ]; then
+            PY_URL="https://github.com/astral-sh/python-build-standalone/releases/download/20240415/cpython-3.11.9+20240415-aarch64-apple-darwin-install_only.tar.gz"
+            CF_URL="https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-arm64.tgz"
+          else
+            PY_URL="https://github.com/astral-sh/python-build-standalone/releases/download/20240415/cpython-3.11.9+20240415-x86_64-apple-darwin-install_only.tar.gz"
+            CF_URL="https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-amd64.tgz"
+          fi
+          curl -fsSL "$PY_URL" -o python_mac.tar.gz
           tar -xzf python_mac.tar.gz -C tilux_engine_dist/runtime --strip-components=1
           rm -f python_mac.tar.gz
 
           # Install dependencies into standalone runtime
           ./tilux_engine_dist/runtime/bin/python3 -m pip install -r requirements.txt --prefer-binary
 
-          # Pre-bundle official cloudflared binary (native arm64 for Apple Silicon)
-          curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-arm64.tgz -o cf.tgz
+          # Pre-bundle official cloudflared binary matching runner architecture
+          curl -fsSL "$CF_URL" -o cf.tgz
           tar -xzf cf.tgz -C tilux_engine_dist
           rm -f cf.tgz
           chmod +x tilux_engine_dist/cloudflared || true
@@ -295,9 +337,14 @@ jobs:
         run: npm run build:win
         working-directory: ./tilux-client
 
-      - name: Build Electron App (Mac)
+      - name: Build Electron App (Mac Apple Silicon)
         if: matrix.os == 'macos-latest'
-        run: npm run build:mac
+        run: npm run build:mac:arm64
+        working-directory: ./tilux-client
+
+      - name: Build Electron App (Mac Intel x64)
+        if: matrix.os == 'macos-15-intel'
+        run: npm run build:mac:x64
         working-directory: ./tilux-client
 
       - name: Install Linux Build Dependencies (bsdtar for pacman)
@@ -315,12 +362,26 @@ jobs:
           name: Tilux-Installers-${{ matrix.os }}
           path: ./tilux-client/dist/*.*
 
-      - name: Publish Direct to GitHub Release v1.0.0
+      - name: Publish Direct to GitHub Release v1.1.0
         uses: softprops/action-gh-release@v2
         if: github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
         with:
-          tag_name: v1.0.0
-          name: "Tilux ASM Official v1.0.0 Launch"
+          tag_name: v1.1.0
+          name: "Tilux ASM v1.1.0 - Security Patch, Voice Awake Patch & Lightweight Experience"
+          body: |
+            ## Tilux ASM v1.1.0 - Security Patch, Voice Awake Patch & Lightweight Experience
+
+            ### Security & Billing Patch
+            - Hardened local & remote API authentication (`verify_request_auth`, `is_direct_localhost`), `/api/file` traversal protection, and Socket.IO room/session pairing enforcement.
+            - Enforced Firebase ID token header forwarding (`X-Tilux-Id-Token`) for proxy identity checks, hardened payment verification & OTP validation, moved secrets to OS keyring/env, enabled Electron `contextIsolation`, and aligned the `$0.20` free trial & cache/token accounting.
+
+            ### Voice Awake & Cross-OS Audio Patch
+            - Fixed wake-word and STT edge cases across Windows, macOS (Apple Silicon & 64-bit Intel `x64`), and Linux (`libportaudio2`, Wayland guards, macOS microphone entitlements, `MACOSX_DEPLOYMENT_TARGET=12.0`).
+            - Fixed wake-popup response visibility when TTS is muted, raised voice tool-call limit (`max_tokens = 768`), added one-breath command continuation, and sped up transcription with lazy Whisper loading, pre-speech silence trimming, `50ms` VAD chunks, and an optional Instant Offline Vosk mode.
+
+            ### Smoother Experience & Lightweight Performance
+            - Real-time `agent_token` response streaming across Desktop, Wake Popup (Socket.IO push replacing polling), Mobile Web, and Expo Mobile.
+            - Persistent warm Playwright browser session reuse, conditional dev prompt rules, GPU-composited wake animations, idle voice/OCR model unloading, log rotation, session history pruning, and an **Updates & System Notices** card in Settings with zero-cost GitHub release download & installer launch.
           draft: false
           prerelease: false
           make_latest: true

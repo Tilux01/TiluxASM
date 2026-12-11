@@ -29,6 +29,10 @@ let isAppQuitting = false;
 let keepBackendOnQuit = false;
 
 app.on('second-instance', (event, commandLine, workingDirectory) => {
+    if (Array.isArray(commandLine) && commandLine.includes('--widget')) {
+        createWakeWindow(true);
+        return;
+    }
     if (mainWindow) {
         if (mainWindow.isMinimized()) mainWindow.restore();
         mainWindow.show();
@@ -291,14 +295,26 @@ async function setupAndRunBackend() {
         const customEnv = Object.assign({}, process.env, {
             TILUX_USER_DATA_DIR: backendCwd,
             TILUX_RESOURCES_DIR: resourcesBackend,
+            TILUX_APP_VERSION: app.getVersion(),
             PYTHONPATH: app.isPackaged 
                 ? `${backendCwd}${path.delimiter}${resourcesBackend}${path.delimiter}${process.env.PYTHONPATH || ''}` 
                 : (process.env.PYTHONPATH || '')
         });
-        // Write persistent startup logs to userData/backend/backend_startup.log
+        if (app.isPackaged && process.platform === 'linux') {
+            const bundledLibDir = path.join(resourcesBackend, 'runtime', 'lib');
+            customEnv.LD_LIBRARY_PATH = `${bundledLibDir}${path.delimiter}${process.env.LD_LIBRARY_PATH || ''}`;
+        }
+        // Write persistent startup logs to userData/backend/backend_startup.log (rotate above 1.5MB)
         const logFilePath = path.join(backendCwd, 'backend_startup.log');
+        const oldLogPath = path.join(backendCwd, 'backend_startup.log.old');
         let logStream = null;
         try {
+            if (fs.existsSync(logFilePath)) {
+                const stat = fs.statSync(logFilePath);
+                if (stat.size > 1.5 * 1024 * 1024) {
+                    try { fs.renameSync(logFilePath, oldLogPath); } catch (_) {}
+                }
+            }
             logStream = fs.createWriteStream(logFilePath, { flags: 'a' });
             logStream.write(`\n=== Launch ${new Date().toISOString()} ===\n`);
             logStream.write(`pyExe: ${pyExe}\n`);
@@ -398,8 +414,9 @@ function createWindow () {
         minHeight: 600,
         webPreferences: {
             preload: path.join(__dirname, 'preload.js'),
-            nodeIntegration: true, // required for ipcRenderer in loading.html
-            contextIsolation: false,
+            nodeIntegration: false,
+            contextIsolation: true,
+            backgroundThrottling: false,
             devTools: true // Enabled so developer can pass --debug to inspect
         },
         autoHideMenuBar: true,
@@ -663,27 +680,38 @@ function createWakeWindow(showImmediately = true) {
 
     wakeWindow.loadFile(path.join(__dirname, 'src', 'wake_popup.html'));
     
-    // Position at the bottom center of the screen workArea (above the taskbar with glow headroom)
-    const { screen } = require('electron');
-    const primaryDisplay = screen.getPrimaryDisplay();
-    const workArea = primaryDisplay.workArea;
-    
-    wakeWindow.setBounds({
-        x: Math.round(workArea.x + (workArea.width / 2) - (winWidth / 2)),
-        y: Math.round(workArea.y + workArea.height - winHeight + 10),
-        width: winWidth,
-        height: winHeight
-    });
+    // Position at the bottom center of the screen workArea (Wayland compositors may ignore setBounds)
+    try {
+        const { screen } = require('electron');
+        const primaryDisplay = screen.getPrimaryDisplay();
+        const workArea = primaryDisplay.workArea;
+
+        wakeWindow.setBounds({
+            x: Math.round(workArea.x + (workArea.width / 2) - (winWidth / 2)),
+            y: Math.round(workArea.y + workArea.height - winHeight + 10),
+            width: winWidth,
+            height: winHeight
+        });
+    } catch (_) {}
 
     if (process.platform === 'win32') {
         wakeWindow.setAlwaysOnTop(true, 'screen-saver');
+    } else if (process.platform === 'darwin') {
+        wakeWindow.setAlwaysOnTop(true, 'floating');
+        try {
+            wakeWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+        } catch (_) {}
     } else {
         wakeWindow.setAlwaysOnTop(true, 'floating');
     }
     
     if (showImmediately) {
-        wakeWindow.show();
-        wakeWindow.focus();
+        if (process.platform === 'darwin' && typeof wakeWindow.showInactive === 'function') {
+            wakeWindow.showInactive();
+        } else {
+            wakeWindow.show();
+            wakeWindow.focus();
+        }
     }
     
     wakeWindow.on('close', () => {
@@ -728,10 +756,11 @@ ipcMain.on('open-chat-with-prompt', (event, prompt) => {
 
 ipcMain.on('show-notification', (event, text) => {
     if (Notification.isSupported()) {
+        const iconName = process.platform === 'win32' ? 'icon.ico' : 'icon.png';
         const notif = new Notification({
             title: 'Tilux',
             body: text,
-            icon: path.join(__dirname, 'templates', 'app.png')
+            icon: path.join(__dirname, 'src', iconName)
         });
         notif.on('click', () => {
             if (mainWindow) {
@@ -748,14 +777,25 @@ ipcMain.on('restart-app-and-server', () => {
     exitPythonProcess();
 
     const backendCwd = app.isPackaged ? path.join(app.getPath('userData'), 'backend') : path.join(__dirname, '..');
-    const pyExe = process.platform === 'win32'
-        ? (fs.existsSync(path.join(backendCwd, 'venv', 'Scripts', 'python.exe')) ? path.join(backendCwd, 'venv', 'Scripts', 'python.exe') : 'python')
-        : (fs.existsSync(path.join(backendCwd, 'venv', 'bin', 'python')) ? path.join(backendCwd, 'venv', 'bin', 'python') : 'python3');
+    const resourcesBackend = path.join(process.resourcesPath || '', 'backend');
+    const bundledPython = process.platform === 'win32'
+        ? path.join(resourcesBackend, 'runtime', 'python.exe')
+        : path.join(resourcesBackend, 'runtime', 'bin', 'python3');
+    const venvPython = process.platform === 'win32'
+        ? path.join(backendCwd, 'venv', 'Scripts', 'python.exe')
+        : path.join(backendCwd, 'venv', 'bin', 'python3');
+
+    let pyExe = process.platform === 'win32' ? 'python' : 'python3';
+    if (app.isPackaged && fs.existsSync(bundledPython)) {
+        pyExe = bundledPython;
+    } else if (fs.existsSync(venvPython)) {
+        pyExe = venvPython;
+    }
 
     const restartScript = path.join(backendCwd, 'restart_server.py');
     try {
         const { spawn } = require('child_process');
-        spawn(pyExe, [restartScript, '--restart-app', '--no-wait'], {
+        spawn(pyExe, [restartScript, '--app-dir', backendCwd, '--no-wait'], {
             cwd: backendCwd,
             detached: true,
             stdio: 'ignore',
@@ -767,6 +807,128 @@ ipcMain.on('restart-app-and-server', () => {
 
     app.relaunch();
     app.exit(0);
+});
+
+ipcMain.handle('get-app-version', () => app.getVersion());
+
+function _isAllowedUpdateHost(hostname) {
+    const h = String(hostname || '').toLowerCase();
+    return h === 'github.com' || h.endsWith('.github.com') || h.endsWith('.githubusercontent.com');
+}
+
+function _downloadHttpsWithRedirects(targetUrl, destPartPath, onProgress, redirectsLeft = 5) {
+    const https = require('https');
+    return new Promise((resolve, reject) => {
+        let parsed;
+        try {
+            parsed = new URL(targetUrl);
+        } catch (err) {
+            reject(new Error('Invalid update URL'));
+            return;
+        }
+        if (parsed.protocol !== 'https:' || !_isAllowedUpdateHost(parsed.hostname)) {
+            reject(new Error('Untrusted update host'));
+            return;
+        }
+        const req = https.get(targetUrl, {
+            headers: { 'User-Agent': 'Tilux-ASM-Updater' }
+        }, (res) => {
+            if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location) {
+                res.resume();
+                if (redirectsLeft <= 0) {
+                    reject(new Error('Too many redirects'));
+                    return;
+                }
+                const nextUrl = new URL(res.headers.location, targetUrl).toString();
+                _downloadHttpsWithRedirects(nextUrl, destPartPath, onProgress, redirectsLeft - 1)
+                    .then(resolve)
+                    .catch(reject);
+                return;
+            }
+            if (res.statusCode !== 200) {
+                res.resume();
+                reject(new Error(`Download failed (HTTP ${res.statusCode})`));
+                return;
+            }
+            const ctype = String(res.headers['content-type'] || '').toLowerCase();
+            if (ctype.includes('text/html')) {
+                res.resume();
+                reject(new Error('HTML_RELEASE_PAGE'));
+                return;
+            }
+            const totalBytes = parseInt(res.headers['content-length'] || '0', 10) || 0;
+            let received = 0;
+            const out = fs.createWriteStream(destPartPath);
+            res.on('data', (chunk) => {
+                received += chunk.length;
+                if (onProgress) onProgress(received, totalBytes);
+            });
+            res.pipe(out);
+            out.on('finish', () => {
+                out.close(() => resolve({ received, totalBytes }));
+            });
+            out.on('error', (err) => {
+                try { fs.unlinkSync(destPartPath); } catch (_) {}
+                reject(err);
+            });
+        });
+        req.on('error', (err) => reject(err));
+        req.setTimeout(30000, () => {
+            req.destroy(new Error('Download timed out'));
+        });
+    });
+}
+
+ipcMain.handle('download-and-open-update', async (event, downloadUrl) => {
+    try {
+        const cleanUrl = String(downloadUrl || '').trim();
+        const parsed = new URL(cleanUrl);
+        if (parsed.protocol !== 'https:' || !_isAllowedUpdateHost(parsed.hostname)) {
+            return { status: 'error', message: 'Untrusted release URL.' };
+        }
+        const baseNameRaw = path.basename(parsed.pathname || '') || `Tilux-Update-${Date.now()}`;
+        const safeName = baseNameRaw.replace(/[^a-zA-Z0-9._-]/g, '_');
+        const isBinaryAsset = /\.(exe|dmg|appimage|deb|pacman|zip)$/i.test(safeName);
+        if (!isBinaryAsset) {
+            await shell.openExternal(cleanUrl);
+            return { status: 'opened_browser', message: 'Opened GitHub Release page.' };
+        }
+
+        const downloadsDir = app.getPath('downloads');
+        const destPath = path.join(downloadsDir, safeName);
+        const partPath = destPath + '.part';
+        if (fs.existsSync(partPath)) {
+            try { fs.unlinkSync(partPath); } catch (_) {}
+        }
+
+        await _downloadHttpsWithRedirects(cleanUrl, partPath, (received, total) => {
+            const pct = total > 0 ? Math.min(100, Math.round((received / total) * 100)) : null;
+            if (mainWindow && !mainWindow.isDestroyed()) {
+                mainWindow.webContents.send('update-download-progress', {
+                    percent: pct,
+                    receivedMB: (received / (1024 * 1024)).toFixed(1),
+                    totalMB: total > 0 ? (total / (1024 * 1024)).toFixed(1) : null
+                });
+            }
+        });
+
+        fs.renameSync(partPath, destPath);
+        if (process.platform === 'linux' && /\.appimage$/i.test(destPath)) {
+            try { fs.chmodSync(destPath, 0o755); } catch (_) {}
+        }
+        const openErr = await shell.openPath(destPath);
+        if (openErr) {
+            shell.showItemInFolder(destPath);
+            return { status: 'downloaded', path: destPath, message: 'Saved to Downloads folder.' };
+        }
+        return { status: 'opened_installer', path: destPath };
+    } catch (err) {
+        if (err && err.message === 'HTML_RELEASE_PAGE') {
+            try { await shell.openExternal(String(downloadUrl)); } catch (_) {}
+            return { status: 'opened_browser', message: 'Opened release page in browser.' };
+        }
+        return { status: 'error', message: err.message || 'Update download failed.' };
+    }
 });
 
 ipcMain.handle('send-otp-email', async (event, { to, purpose }) => {

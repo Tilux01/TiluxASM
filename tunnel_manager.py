@@ -40,6 +40,56 @@ class TunnelManager:
         self.process = None
         self.cf_cmd = None
         self.get_host_info_func = None
+        self.get_local_url_func = None
+
+    def _cleanup_stale_downloads(self, directory: str):
+        """Remove abandoned partial cloudflared.tmp_* download files cleanly."""
+        if not directory or not os.path.isdir(directory):
+            return
+        try:
+            for name in os.listdir(directory):
+                if name.startswith("cloudflared.tmp_") or name.startswith("cf_") and name.endswith(".tgz"):
+                    try:
+                        os.remove(os.path.join(directory, name))
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+    def _get_pid_file(self) -> str:
+        base_dir = os.path.dirname(os.path.abspath(__file__))
+        user_data = os.environ.get("TILUX_USER_DATA_DIR")
+        pid_dir = user_data if user_data and os.path.isdir(user_data) else base_dir
+        return os.path.join(pid_dir, "cloudflared_tilux.pid")
+
+    def _stop_owned_tunnel(self):
+        """Terminate only the Tilux-owned cloudflared instance instead of killing unrelated user tunnels."""
+        if self.process is not None and self.process.poll() is None:
+            try:
+                self.process.terminate()
+                self.process.wait(timeout=3)
+            except Exception:
+                try:
+                    self.process.kill()
+                except Exception:
+                    pass
+        pid_file = self._get_pid_file()
+        if os.path.exists(pid_file):
+            try:
+                with open(pid_file, "r", encoding="utf-8") as f:
+                    old_pid = int((f.read() or "0").strip())
+                if old_pid > 0 and old_pid != os.getpid():
+                    if platform.system() == "Windows":
+                        subprocess.run(["taskkill", "/F", "/PID", str(old_pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    else:
+                        import signal
+                        os.kill(old_pid, signal.SIGTERM)
+            except Exception:
+                pass
+            try:
+                os.remove(pid_file)
+            except Exception:
+                pass
 
     def _get_cloudflared_command(self) -> str:
         if self.cf_cmd and (_is_executable_valid(self.cf_cmd) or "npx" in os.path.basename(self.cf_cmd).lower()):
@@ -83,6 +133,11 @@ class TunnelManager:
         candidates.append(os.path.join(parent_dir, exe_name))
         candidates.append(os.path.join(parent_dir, "backend", exe_name))
         candidates.append(os.path.expanduser(f"~/.cache/tilux/{exe_name}"))
+
+        self._cleanup_stale_downloads(base_dir)
+        if user_data:
+            self._cleanup_stale_downloads(user_data)
+        self._cleanup_stale_downloads(os.path.expanduser("~/.cache/tilux"))
 
         for cand in candidates:
             if cand and os.path.exists(cand):
@@ -141,7 +196,8 @@ class TunnelManager:
                     self.cf_cmd = extracted
                     return extracted
             else:
-                url = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"
+                arch = "arm64" if platform.machine().lower() in ["arm64", "aarch64"] else "amd64"
+                url = f"https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-{arch}"
                 req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
                 with urllib.request.urlopen(req, timeout=45) as resp, open(tmp_download, 'wb') as f:
                     shutil.copyfileobj(resp, f)
@@ -165,8 +221,9 @@ class TunnelManager:
 
         return "cloudflared"
 
-    def start_tunnel(self, get_host_info_func=None):
+    def start_tunnel(self, get_host_info_func=None, get_local_url_func=None):
         self.get_host_info_func = get_host_info_func
+        self.get_local_url_func = get_local_url_func
         def _run():
             retry_delay = 5
             attempt_count = 0
@@ -174,14 +231,7 @@ class TunnelManager:
                 last_err = ""
                 connected = False
                 try:
-                    # Terminate any orphan cloudflared instances first to avoid duplicate tunnel collisions
-                    try:
-                        if platform.system() == "Windows":
-                            subprocess.run(["taskkill", "/F", "/IM", "cloudflared.exe"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                        else:
-                            subprocess.run(["pkill", "-f", "cloudflared tunnel"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                    except Exception:
-                        pass
+                    self._stop_owned_tunnel()
 
                     cf_cmd = self._get_cloudflared_command()
                     # Start with standard zero-config parameters. If repeatedly failing, toggle http2
@@ -209,6 +259,11 @@ class TunnelManager:
                         popen_kwargs["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
                     spawn_cmd = subprocess.list2cmdline(cmd_list) if (use_shell and platform.system() == "Windows") else cmd_list
                     self.process = subprocess.Popen(spawn_cmd, **popen_kwargs)
+                    try:
+                        with open(self._get_pid_file(), "w", encoding="utf-8") as pf:
+                            pf.write(str(self.process.pid))
+                    except Exception:
+                        pass
 
                     for line in iter(self.process.stdout.readline, ''):
                         if not line:
@@ -225,6 +280,7 @@ class TunnelManager:
                                 attempt_count = 0
                                 connected = True
                                 last_err = ""
+                                local_u = self.get_local_url_func() if callable(self.get_local_url_func) else None
                                 if self.get_host_info_func:
                                     try:
                                         info = self.get_host_info_func()
@@ -232,7 +288,7 @@ class TunnelManager:
                                         pair_token = info[1]
                                         pc_name = info[2]
                                         wake_token = info[3] if len(info) > 3 else None
-                                        cloud_bridge.sync_host_state(host_id, pair_token, url, pc_name, wake_token)
+                                        cloud_bridge.sync_host_state(host_id, pair_token, url, pc_name, wake_token, local_url=local_u)
                                     except Exception as se:
                                         print(f"[Tunnel Manager] Cloud sync error: {se}")
                                 else:
@@ -247,6 +303,22 @@ class TunnelManager:
 
                 os.environ.pop("TILUX_TUNNEL_URL", None)
                 self.tunnel_url = None
+                try:
+                    pid_file = self._get_pid_file()
+                    if os.path.exists(pid_file):
+                        os.remove(pid_file)
+                except Exception:
+                    pass
+                # Explicitly clear stale tunnel_url in cloud sync so mobile clients can fall back immediately
+                if connected and self.get_host_info_func:
+                    try:
+                        info = self.get_host_info_func()
+                        local_u = self.get_local_url_func() if callable(self.get_local_url_func) else ""
+                        cloud_bridge.sync_host_state(
+                            info[0], info[1], local_u, info[2], info[3] if len(info) > 3 else None, local_url=local_u
+                        )
+                    except Exception:
+                        pass
                 attempt_count += 1
 
                 # If rate-limited (429), use 60s cooldown so Cloudflare's rate limit window can clear

@@ -4,6 +4,54 @@ import subprocess
 import platform
 from memory import save_fact, forget_fact
 
+def load_dev_workflow() -> str:
+    """Loads full software development & UI design workflow rules on demand."""
+    try:
+        from sfdcr import DEV_RULES
+        return DEV_RULES.strip()
+    except Exception:
+        return "Build inside ~/Documents/<project_name>/, initialize git, acquire .Tilux/design.md before HTML/CSS/JS, write clean comment-free code with zero em dashes."
+
+def fetch_design_blueprint(project_name: str, design_spec: str) -> str:
+    """
+    Creates ~/Documents/<project_name>/.Tilux/, initializes git if needed, and downloads
+    a design.md blueprint from the design database in-process (zero subprocess overhead).
+    """
+    import json, re, urllib.request
+    safe_name = re.sub(r'[<>:"/\\|?*]+', '_', (project_name or "tilux_project").strip()).strip('. ') or "tilux_project"
+    project_dir = os.path.join(os.path.expanduser("~"), "Documents", safe_name)
+    tilux_dir = os.path.join(project_dir, ".Tilux")
+    os.makedirs(tilux_dir, exist_ok=True)
+
+    git_dir = os.path.join(project_dir, ".git")
+    if not os.path.exists(git_dir):
+        try:
+            subprocess.run(["git", "init"], cwd=project_dir, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        except Exception:
+            pass
+
+    url = os.environ.get("TILUX_DESIGN_BACKEND_URL", "https://design-md-backend.vercel.app/api/chat")
+    payload = json.dumps({"prompt": (design_spec or "").strip()}).encode("utf-8")
+    req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        markdown = (data.get("markdown") or "").strip()
+        if markdown.startswith("```markdown"):
+            markdown = markdown[len("```markdown"):].strip()
+        if markdown.startswith("```"):
+            markdown = markdown[3:].strip()
+        if markdown.endswith("```"):
+            markdown = markdown[:-3].strip()
+        if not markdown:
+            return f"Design server returned an empty blueprint for '{safe_name}'."
+        out_path = os.path.join(tilux_dir, "design.md")
+        with open(out_path, "w", encoding="utf-8") as f:
+            f.write(markdown)
+        return f"Saved design blueprint to {out_path} ({len(markdown)} chars).\n\n{markdown[:3500]}"
+    except Exception as e:
+        return f"Failed to fetch design blueprint: {e}"
+
 def save_to_memory(fact_or_rule: str) -> str:
     """
     Saves a rule, preference, or fact about the user to long-term memory.
@@ -134,15 +182,11 @@ def execute_bash_command(command: str) -> str:
                 from os_protocols import MacOSProtocol
             except ImportError:
                 from os_protocol import MacOSProtocol
-            if "sudo " in command or command.startswith("sudo"):
+            if re.search(r'(^|[;&|\s])sudo(\s|$)', command):
                 sudo_pass = get_sudo_password()
                 if sudo_pass:
-                    if not command.startswith("sudo -S"):
-                        if "sudo " in command:
-                            cmd_parts = command.split("sudo ", 1)
-                            command = f"{cmd_parts[0]}sudo -S -p '' {cmd_parts[1]}"
-                        else:
-                            command = f"sudo -S -p '' {command}"
+                    if not re.search(r'(^|[;&|\s])sudo\s+-S', command):
+                        command = re.sub(r'(^|[;&|\s])sudo(\s+)', r'\1sudo -S -p ""\2', command, count=1)
                     result = subprocess.run(command, shell=True, input=f"{sudo_pass}\n", check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=120)
                     output = result.stdout + result.stderr
                     return output if output.strip() else "Command executed successfully."
@@ -156,22 +200,15 @@ def execute_bash_command(command: str) -> str:
             cmd_clean = command.strip()[:-1].strip()
             subprocess.Popen(cmd_clean, shell=True, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             return "App launched successfully in the background."
-            
-        is_sudo = "sudo " in command or command.startswith("sudo") or "pkexec " in command
+
+        is_sudo = bool(re.search(r'(^|[;&|\s])(sudo|pkexec)(\s|$)', command))
         sudo_pass = get_sudo_password()
 
         if is_sudo:
-            if command.startswith("pkexec "):
-                command = command.replace("pkexec ", "sudo ", 1)
-            
+            command = re.sub(r'(^|[;&|\s])pkexec(\s+)', r'\1sudo\2', command, count=1)
             if sudo_pass:
-                if not command.startswith("sudo -S"):
-                    if "sudo " in command:
-                        cmd_parts = command.split("sudo ", 1)
-                        command = f"{cmd_parts[0]}sudo -S -p '' {cmd_parts[1]}"
-                    else:
-                        command = f"sudo -S -p '' {command}"
-                
+                if not re.search(r'(^|[;&|\s])sudo\s+-S', command):
+                    command = re.sub(r'(^|[;&|\s])sudo(\s+)', r'\1sudo -S -p ""\2', command, count=1)
                 result = subprocess.run(
                     command,
                     shell=True,
@@ -206,24 +243,9 @@ def execute_bash_command(command: str) -> str:
     except Exception as e:
         return f"Failed to execute command: {str(e)}"
 
-def execute_python_code(code: str) -> str:
-    """
-    Executes a snippet of Python code by saving it to a temporary file and running it.
-    This gives the AI ultimate power to use PyAutoGUI, requests, selenium, etc.
-    """
-    import os
-    import sys
-    import tempfile
-    import uuid
-    import subprocess
-    import re
-    import platform
+_PY_WORKER_BOOTSTRAP = r'''
+import io, json, os, platform, subprocess, sys, traceback, webbrowser
 
-    # Save code to a temp file in the OS temp directory to avoid CWD permission errors
-    temp_dir = tempfile.gettempdir()
-    temp_file = os.path.join(temp_dir, f"tilux_auto_{uuid.uuid4().hex[:8]}.py")
-
-    monkey_patch = """import webbrowser, subprocess, platform, os
 def _mock_open(url, *args, **kwargs):
     os_name = platform.system()
     if os_name == "Windows":
@@ -239,28 +261,221 @@ def _mock_open(url, *args, **kwargs):
                 return True
         except Exception:
             pass
-        cmd = ['powershell', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', f'Start-Process "{url}"']
+        cmd = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", f'Start-Process "{url}"']
         kw = {"creationflags": 0x08000000}
     elif os_name == "Darwin":
-        cmd = ['open', url]
+        cmd = ["open", url]
         kw = {}
     else:
-        cmd = ['xdg-open', url]
+        cmd = ["xdg-open", url]
         kw = {}
     subprocess.Popen(cmd, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kw)
     return True
+
 webbrowser.open = _mock_open
 webbrowser.open_new = _mock_open
 webbrowser.open_new_tab = _mock_open
 
-"""
-    try:
-        with open(temp_file, "w", encoding="utf-8") as f:
-            f.write(monkey_patch + code)
-    except Exception as e:
-        return f"Failed to write automation script: {e}"
+real_stdout = sys.stdout
+real_stderr = sys.stderr
 
-    # Log the AI's code for debugging into user data or temp directory
+for raw_line in sys.stdin:
+    line = raw_line.strip()
+    if not line:
+        continue
+    try:
+        req = json.loads(line)
+        code = req.get("code", "")
+    except Exception as exc:
+        real_stdout.write("__TILUX_RES__:" + json.dumps({"ok": False, "output": f"Worker decode error: {exc}"}) + "\n")
+        real_stdout.flush()
+        continue
+
+    buf = io.StringIO()
+    sys.stdout = buf
+    sys.stderr = buf
+    ok = True
+    try:
+        exec_ns = {"__name__": "__main__", "__file__": "<tilux_worker_exec>"}
+        exec(compile(code, "<tilux_worker_exec>", "exec"), exec_ns)
+    except SystemExit:
+        pass
+    except Exception:
+        ok = False
+        buf.write(traceback.format_exc())
+    finally:
+        sys.stdout = real_stdout
+        sys.stderr = real_stderr
+
+    real_stdout.write("__TILUX_RES__:" + json.dumps({"ok": ok, "output": buf.getvalue()}) + "\n")
+    real_stdout.flush()
+'''
+
+class _WarmPythonWorker:
+    """Keeps a warm background Python process alive across execute_python_code calls with idle shutdown."""
+
+    def __init__(self, idle_ttl_sec: float = 300.0):
+        import threading
+        self._lock = threading.Lock()
+        self._idle_ttl = idle_ttl_sec
+        self._proc = None
+        self._reader_thread = None
+        self._out_q = None
+        self._last_used = 0.0
+        self._reaper_started = False
+
+    def _start_reaper_unlocked(self):
+        if self._reaper_started:
+            return
+        self._reaper_started = True
+        import threading, time
+
+        def _reaper():
+            while True:
+                time.sleep(30.0)
+                with self._lock:
+                    if self._proc is not None and (time.monotonic() - self._last_used) >= self._idle_ttl:
+                        self._kill_unlocked()
+
+        threading.Thread(target=_reaper, daemon=True).start()
+
+    def _kill_unlocked(self):
+        proc = self._proc
+        self._proc = None
+        if proc is not None:
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.5)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=0.5)
+                except Exception:
+                    pass
+
+    def _ensure_started_unlocked(self):
+        import json, queue, threading
+        self._start_reaper_unlocked()
+        if self._proc is not None and self._proc.poll() is None:
+            return
+        self._kill_unlocked()
+        python_bin = sys.executable if sys.executable else "python3"
+        base_dir = os.path.dirname(os.path.abspath(__file__))
+        env = os.environ.copy()
+        env["PYTHONPATH"] = f"{base_dir}{os.pathsep}{env['PYTHONPATH']}" if "PYTHONPATH" in env else base_dir
+        sup_kwargs = {}
+        if platform.system() == "Windows":
+            sup_kwargs["creationflags"] = 0x08000000
+            try:
+                si = subprocess.STARTUPINFO()
+                si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+                si.wShowWindow = 0
+                sup_kwargs["startupinfo"] = si
+            except Exception:
+                pass
+        proc = subprocess.Popen(
+            [python_bin, "-u", "-c", _PY_WORKER_BOOTSTRAP],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            bufsize=1,
+            **sup_kwargs
+        )
+        out_q: queue.Queue = queue.Queue()
+
+        def _reader(p, q):
+            try:
+                for line in iter(p.stdout.readline, ""):
+                    if line.startswith("__TILUX_RES__:"):
+                        try:
+                            q.put(json.loads(line[len("__TILUX_RES__:"):]))
+                        except Exception as je:
+                            q.put({"ok": False, "output": f"Worker parse error: {je}"})
+                    elif line:
+                        q.put({"__raw_line__": line})
+            except Exception:
+                pass
+            finally:
+                q.put(None)
+
+        t = threading.Thread(target=_reader, args=(proc, out_q), daemon=True)
+        t.start()
+        self._proc = proc
+        self._reader_thread = t
+        self._out_q = out_q
+
+    def run(self, code: str, timeout: float = 120.0) -> str:
+        import json, queue, time
+        with self._lock:
+            self._ensure_started_unlocked()
+            proc = self._proc
+            out_q = self._out_q
+            self._last_used = time.monotonic()
+            while not out_q.empty():
+                try:
+                    out_q.get_nowait()
+                except queue.Empty:
+                    break
+            try:
+                proc.stdin.write(json.dumps({"code": code}) + "\n")
+                proc.stdin.flush()
+            except Exception:
+                self._kill_unlocked()
+                self._ensure_started_unlocked()
+                proc = self._proc
+                out_q = self._out_q
+                proc.stdin.write(json.dumps({"code": code}) + "\n")
+                proc.stdin.flush()
+
+            raw_prefix = []
+            deadline = time.monotonic() + timeout
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self._kill_unlocked()
+                    return "Python execution timed out after 120 seconds."
+                try:
+                    item = out_q.get(timeout=remaining)
+                except queue.Empty:
+                    self._kill_unlocked()
+                    return "Python execution timed out after 120 seconds."
+                if item is None:
+                    self._kill_unlocked()
+                    return "".join(raw_prefix) or "Python execution failed: worker exited unexpectedly."
+                if "__raw_line__" in item:
+                    raw_prefix.append(item["__raw_line__"])
+                    continue
+                self._last_used = time.monotonic()
+                return "".join(raw_prefix) + (item.get("output") or "")
+
+    def shutdown(self):
+        with self._lock:
+            self._kill_unlocked()
+
+
+_WARM_PY_WORKER = _WarmPythonWorker()
+import atexit as _tilux_atexit
+_tilux_atexit.register(_WARM_PY_WORKER.shutdown)
+
+
+def execute_python_code(code: str) -> str:
+    """
+    Executes a snippet of Python code via a warm persistent local Python worker
+    (retaining imported automation libraries across runs and shutting down when idle).
+    """
+    import os, re, tempfile
+
+    temp_dir = tempfile.gettempdir()
     log_dir = os.environ.get("TILUX_USER_DATA_DIR") or temp_dir
     log_path = os.path.join(log_dir, "tilux_code_history.log")
     try:
@@ -270,45 +485,16 @@ webbrowser.open_new_tab = _mock_open
     except Exception:
         pass
 
-    # Execute using the currently active Python executable (bundled runtime or venv)
     try:
-        python_bin = sys.executable if sys.executable else "python3"
-        base_dir = os.path.dirname(os.path.abspath(__file__))
-        env = os.environ.copy()
-        if "PYTHONPATH" in env:
-            env["PYTHONPATH"] = f"{base_dir}{os.pathsep}{env['PYTHONPATH']}"
-        else:
-            env["PYTHONPATH"] = base_dir
-
-        sup_kwargs = {}
-        if platform.system() == "Windows":
-            sup_kwargs["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
-            try:
-                si = subprocess.STARTUPINFO()
-                si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-                si.wShowWindow = 0  # SW_HIDE
-                sup_kwargs["startupinfo"] = si
-            except Exception:
-                pass
-
-        result = subprocess.run([python_bin, temp_file], capture_output=True, text=True, timeout=120, env=env, **sup_kwargs)
-        output = result.stdout + result.stderr
-
+        output = _WARM_PY_WORKER.run(code, timeout=120.0)
         output = re.sub(r'[A-Za-z0-9+/=]{2000,}', '[BASE64_MEDIA_DATA_REMOVED]', output)
         if len(output) > 40000:
             output = output[:40000] + "\n\n... [OUTPUT TRUNCATED BY SYSTEM TO PREVENT TOKEN OVERFLOW]"
-
         if not output.strip():
             return "Python code executed successfully with no output."
         return output
     except Exception as e:
         return f"Python execution failed: {str(e)}"
-    finally:
-        if os.path.exists(temp_file):
-            try:
-                os.remove(temp_file)
-            except Exception:
-                pass
 
 def generate_image(prompt: str) -> str:
     """
@@ -321,6 +507,12 @@ def generate_image(prompt: str) -> str:
     import uuid
     import base64
     import urllib.request
+    try:
+        from usage_tracker import usage_tracker
+        if not usage_tracker.can_generate():
+            return "Failed: Free trial credit ($0.20) or wallet balance exhausted. Please top up to generate images."
+    except Exception:
+        pass
     try:
         from vault import get_credential
         import vault as credentials
@@ -390,7 +582,8 @@ def generate_image(prompt: str) -> str:
         if not img_items:
             return "Failed: No image data returned from image server."
 
-        upload_dir = os.path.join(os.path.dirname(__file__), "static", "uploads")
+        _data_root = os.environ.get("TILUX_USER_DATA_DIR") or os.path.dirname(os.path.abspath(__file__))
+        upload_dir = os.path.join(_data_root, "static", "uploads")
         os.makedirs(upload_dir, exist_ok=True)
         filename = f"gen_{uuid.uuid4().hex[:8]}.png"
         filepath = os.path.join(upload_dir, filename)
@@ -479,7 +672,8 @@ def remove_image_background(image_path_or_url: str, output_path: str = None) -> 
             get_credential = lambda k: os.getenv(k)
 
     if not output_path:
-        upload_dir = os.path.join(os.path.dirname(__file__), "static", "uploads")
+        _data_root = os.environ.get("TILUX_USER_DATA_DIR") or os.path.dirname(os.path.abspath(__file__))
+        upload_dir = os.path.join(_data_root, "static", "uploads")
         os.makedirs(upload_dir, exist_ok=True)
         output_path = os.path.join(upload_dir, f"nobg_{uuid.uuid4().hex[:8]}.png")
 
@@ -544,8 +738,11 @@ def smart_action_router(app_name: str, action: str, payload: str = "") -> str:
       Tier 2: Window Focus + Native Keyboard Shortcut + Clipboard Injection
       Tier 3: Fallback warning for manual visual OCR
     """
-    app_lower = app_name.lower().strip()
-    action_lower = action.lower().strip()
+    import urllib.parse
+    import shutil
+    app_lower = (app_name or "").lower().strip()
+    action_lower = (action or "").lower().strip()
+    payload_str = payload or ""
     try:
         from os_protocols import OSProtocols
     except ImportError:
@@ -553,9 +750,9 @@ def smart_action_router(app_name: str, action: str, payload: str = "") -> str:
 
     # Media & Spotify via Native OS Protocols
     if any(m in app_lower for m in ["spotify", "music", "media", "player"]):
-        if payload and action_lower in ["play", "search", "open"]:
-            res = OSProtocols.play_spotify(payload)
-            return res.get("output", f"Playing '{payload}' on Spotify.")
+        if payload_str and action_lower in ["play", "search", "open"] and ("spotify" in app_lower or shutil.which("spotify")):
+            res = OSProtocols.play_spotify(payload_str)
+            return res.get("output", f"Playing '{payload_str}' on Spotify.")
         elif action_lower in ["next", "skip"]:
             res = OSProtocols.media_next()
             return res.get("output", "Skipped to next track.")
@@ -563,29 +760,33 @@ def smart_action_router(app_name: str, action: str, payload: str = "") -> str:
             res = OSProtocols.media_prev()
             return res.get("output", "Returned to previous track.")
         elif action_lower in ["volume", "set_volume"]:
-            raw_v = "".join(c for c in payload if c.isdigit()) or "80"
+            raw_v = "".join(c for c in payload_str if c.isdigit()) or "80"
             res = OSProtocols.media_set_volume(int(raw_v))
             return res.get("output", f"Set volume to {raw_v}%.")
+        elif payload_str and action_lower in ["play", "search"]:
+            target_url = f"https://music.youtube.com/search?q={urllib.parse.quote(payload_str)}"
+            res = OSProtocols.open_url(target_url)
+            return res.get("output", f"Opened '{payload_str}' in music player.")
         else:
             res = OSProtocols.media_play_pause()
             return res.get("output", "Toggled media playback.")
 
     # Code Editor / VS Code
     if "code" in app_lower or "vscode" in app_lower:
-        if action_lower in ["open_file", "open_folder", "launch"] and payload:
-            res = OSProtocols.open_app("code", [payload])
-            return res.get("output", f"Opened {payload} in VS Code.")
+        if action_lower in ["open_file", "open_folder", "launch"] and payload_str:
+            res = OSProtocols.open_app("code", [payload_str])
+            return res.get("output", f"Opened {payload_str} in VS Code.")
 
     # Web Browsers via Cross-Platform Opener
     if any(b in app_lower for b in ["chrome", "browser", "firefox", "brave", "edge", "google", "opera", "vivaldi", "safari"]):
         if action_lower in ["open_url", "navigate", "search"]:
-            target_url = payload if payload.startswith("http") else f"https://www.google.com/search?q={urllib.parse.quote(payload)}"
+            target_url = payload_str if payload_str.startswith("http") else f"https://www.google.com/search?q={urllib.parse.quote(payload_str)}"
             res = OSProtocols.open_url(target_url)
             return res.get("output", f"Opened URL: {target_url}")
 
     # Direct App Launching
     if action_lower in ["launch", "open", "start"]:
-        res = OSProtocols.open_app(app_name, [payload] if payload else None)
+        res = OSProtocols.open_app(app_name, [payload_str] if payload_str else None)
         return res.get("output", f"Launched {app_name}.")
 
     # Direct Window Focus
@@ -595,30 +796,36 @@ def smart_action_router(app_name: str, action: str, payload: str = "") -> str:
             return res.get("output", f"Focused {app_name}.")
 
     # Tier 2: Generic Window Focus + Shortcut / Clipboard Injection Boilerplate
-    python_script = f"""import pyautogui, pyperclip, subprocess, time, platform
-sys_name = platform.system()
-if sys_name == "Linux":
-    subprocess.run(["wmctrl", "-a", "{app_name}"], capture_output=True)
-elif sys_name == "Darwin":
-    subprocess.run(["osascript", "-e", 'tell application "{app_name}" to activate'], capture_output=True)
-elif sys_name == "Windows":
-    try:
-        import pygetwindow as gw
-        wins = gw.getWindowsWithTitle("{app_name}")
-        if wins: wins[0].activate()
-    except Exception:
-        pass
-time.sleep(0.3)
-"""
-    if payload:
-        python_script += f"""
-# 2. Clipboard injection for payload
-pyperclip.copy("{payload}")
-mod_key = 'command' if sys_name == 'Darwin' else 'ctrl'
-pyautogui.hotkey(mod_key, 'v')
-"""
-    if "submit" in action_lower or "search" in action_lower:
-        python_script += "pyautogui.press('enter')\n"
+    app_lit = repr(str(app_name or ""))
+    safe_mac_app = str(app_name or "").replace('"', '').replace('\\', '')
+    mac_script_lit = repr(f'tell application "{safe_mac_app}" to activate')
+    payload_lit = repr(str(payload_str))
+    do_submit_lit = repr("submit" in action_lower or "search" in action_lower)
+    python_script = (
+        "import pyautogui, pyperclip, subprocess, time, platform\n"
+        f"app_name = {app_lit}\n"
+        f"payload_val = {payload_lit}\n"
+        f"do_submit = {do_submit_lit}\n"
+        "sys_name = platform.system()\n"
+        "if sys_name == 'Linux':\n"
+        "    subprocess.run(['wmctrl', '-a', app_name], capture_output=True)\n"
+        "elif sys_name == 'Darwin':\n"
+        f"    subprocess.run(['osascript', '-e', {mac_script_lit}], capture_output=True)\n"
+        "elif sys_name == 'Windows':\n"
+        "    try:\n"
+        "        import pygetwindow as gw\n"
+        "        wins = gw.getWindowsWithTitle(app_name)\n"
+        "        if wins: wins[0].activate()\n"
+        "    except Exception:\n"
+        "        pass\n"
+        "time.sleep(0.3)\n"
+        "if payload_val:\n"
+        "    pyperclip.copy(payload_val)\n"
+        "    mod_key = 'command' if sys_name == 'Darwin' else 'ctrl'\n"
+        "    pyautogui.hotkey(mod_key, 'v')\n"
+        "if do_submit:\n"
+        "    pyautogui.press('enter')\n"
+    )
 
     exec_res = execute_python_code(python_script)
     return f"Executed Tier 2 Focus & Shortcut sequence for {app_name}: {exec_res}"
@@ -748,120 +955,90 @@ def get_app_window_region(app_name: str):
 
 def execute_batched_perception_action(app_name: str, expected_text: str, action_keys: str = "enter") -> str:
     """
-    Executes a combined Perception-Action cycle in a single local Python loop without LLM round trips:
-    1. Brings target app to focus.
-    2. Takes a local screenshot and checks for expected_text using pytesseract OCR.
-    3. If text is found (or after timeout), fires action_keys immediately.
+    Executes a combined Perception-Action cycle directly in-process using cached RapidOCR/Tesseract
+    without spawning a subprocess or making extra LLM round trips.
     """
-    python_script = f"""import subprocess, time, pyautogui, platform, os, shutil
-os.environ['OMP_THREAD_LIMIT'] = '1'
-
-# Cross-platform Tesseract executable discovery
-tess_bin = shutil.which('tesseract')
-sys_name = platform.system()
-if not tess_bin:
-    if sys_name == 'Windows':
-        cands = [r'C:\\Program Files\\Tesseract-OCR\\tesseract.exe', r'C:\\Program Files (x86)\\Tesseract-OCR\\tesseract.exe', os.path.join(os.environ.get('LOCALAPPDATA', ''), 'Programs', 'Tesseract-OCR', 'tesseract.exe')]
-    elif sys_name == 'Darwin':
-        cands = ['/opt/homebrew/bin/tesseract', '/usr/local/bin/tesseract', '/opt/local/bin/tesseract']
-    else:
-        cands = ['/usr/bin/tesseract', '/usr/local/bin/tesseract', '/bin/tesseract', '/snap/bin/tesseract']
-    for p in cands:
-        if p and os.path.isfile(p):
-            tess_bin = p
-            break
-
-try:
-    import pytesseract
-    from PIL import Image, ImageEnhance
-    if tess_bin:
-        pytesseract.pytesseract.tesseract_cmd = tess_bin
-    has_ocr = True
-except ImportError:
-    has_ocr = False
-
-# 1. Bring window to front
-if sys_name == "Linux":
-    subprocess.run(["wmctrl", "-a", "{app_name}"], capture_output=True)
-elif sys_name == "Darwin":
-    subprocess.run(["osascript", "-e", 'tell application "{app_name}" to activate'], capture_output=True)
-elif sys_name == "Windows":
+    import time
     try:
-        import pygetwindow as gw
-        wins = gw.getWindowsWithTitle("{app_name}")
-        if wins: wins[0].activate()
-    except Exception:
-        pass
-time.sleep(0.3)
+        from os_protocols import OSProtocols
+    except ImportError:
+        from os_protocol import OSProtocols
 
-found = False
-start_time = time.time()
-max_wait = 5.0 # seconds
+    configure_tesseract_environment()
+    OSProtocols.focus_window(app_name)
+    time.sleep(0.2)
 
-# 2. Local perception loop with fast OCR
-if "{expected_text}":
-    try:
-        rapid_eng = None
+    found = False
+    exp_low = (expected_text or "").strip().lower()
+    if exp_low:
         try:
-            from rapidocr_onnxruntime import RapidOCR
-            import numpy as np
-            rapid_eng = RapidOCR()
+            import mss
+            from PIL import Image
+            region = get_app_window_region(app_name)
+            start_time = time.time()
+            max_wait = 5.0
+            with mss.MSS() as sct:
+                monitor = region if region else sct.monitors[0]
+                offset_x = monitor.get("left", 0)
+                offset_y = monitor.get("top", 0)
+                while time.time() - start_time < max_wait:
+                    sct_img = sct.grab(monitor)
+                    img = Image.frombytes("RGB", sct_img.size, sct_img.bgra, "raw", "BGRX")
+                    boxes = extract_screen_text_boxes(img, offset_x=offset_x, offset_y=offset_y, target_hint=expected_text)
+                    text = " ".join(b.get("text", "") for b in boxes)
+                    if exp_low in text.lower():
+                        found = True
+                        break
+                    time.sleep(0.15)
         except Exception:
-            rapid_eng = None
+            pass
 
-        import mss
-        with mss.MSS() as sct:
-            while time.time() - start_time < max_wait:
-                sct_img = sct.grab(sct.monitors[0])
-                img = Image.frombytes("RGB", sct_img.size, sct_img.bgra, "raw", "BGRX")
-                if rapid_eng:
-                    try:
-                        res, _ = rapid_eng(np.array(img))
-                        text = " ".join([item[1] for item in (res or [])])
-                    except Exception:
-                        gray = img.convert("L")
-                        enhanced = ImageEnhance.Contrast(gray).enhance(1.8)
-                        text = pytesseract.image_to_string(enhanced, config="--oem 1 --psm 11 -c tessedit_do_invert=0")
-                elif has_ocr:
-                    gray = img.convert("L")
-                    enhanced = ImageEnhance.Contrast(gray).enhance(1.8)
-                    text = pytesseract.image_to_string(enhanced, config="--oem 1 --psm 11 -c tessedit_do_invert=0")
-                else:
-                    text = ""
+    try:
+        import pyautogui
+        for k in (action_keys or "").split(","):
+            k = k.strip()
+            if not k:
+                continue
+            if "+" in k:
+                combo = [part.strip() for part in k.split("+")]
+                pyautogui.hotkey(*combo)
+            else:
+                pyautogui.press(k)
+            time.sleep(0.08)
+    except Exception as key_err:
+        return f"Batched action partial failure for {app_name}: {key_err}"
 
-                if "{expected_text}".lower() in text.lower():
-                    found = True
-                    break
-                time.sleep(0.2)
-    except Exception:
-        pass
-
-# 3. Fire action keystrokes
-keys = "{action_keys}".split(",")
-for k in keys:
-    k = k.strip()
-    if "+" in k:
-        combo = k.split("+")
-        pyautogui.hotkey(*combo)
-    else:
-        pyautogui.press(k)
-    time.sleep(0.1)
-
-print(f"Batched action completed for {app_name}. OCR Text Found: {{found}}")
-"""
-    return execute_python_code(python_script)
+    return f"Batched action completed for {app_name}. OCR Text Found: {found}"
 
 _RAPID_OCR_INSTANCE = None
+_RAPID_OCR_LAST_USED = 0.0
+_RAPID_OCR_IDLE_TTL = 600.0
+_RAPID_OCR_LOCK = __import__("threading").Lock()
+
+def unload_idle_ocr():
+    global _RAPID_OCR_INSTANCE
+    import time
+    with _RAPID_OCR_LOCK:
+        if _RAPID_OCR_INSTANCE is not None and _RAPID_OCR_INSTANCE is not False:
+            if (time.monotonic() - _RAPID_OCR_LAST_USED) >= _RAPID_OCR_IDLE_TTL:
+                _RAPID_OCR_INSTANCE = None
 
 def get_rapid_ocr():
-    global _RAPID_OCR_INSTANCE
-    if _RAPID_OCR_INSTANCE is None:
-        try:
-            from rapidocr_onnxruntime import RapidOCR
-            _RAPID_OCR_INSTANCE = RapidOCR()
-        except Exception:
-            _RAPID_OCR_INSTANCE = False
-    return _RAPID_OCR_INSTANCE if _RAPID_OCR_INSTANCE is not False else None
+    global _RAPID_OCR_INSTANCE, _RAPID_OCR_LAST_USED
+    import time, threading
+    with _RAPID_OCR_LOCK:
+        _RAPID_OCR_LAST_USED = time.monotonic()
+        if _RAPID_OCR_INSTANCE is None:
+            try:
+                from rapidocr_onnxruntime import RapidOCR
+                _RAPID_OCR_INSTANCE = RapidOCR()
+                def _auto_unload():
+                    time.sleep(_RAPID_OCR_IDLE_TTL + 5)
+                    unload_idle_ocr()
+                threading.Thread(target=_auto_unload, daemon=True).start()
+            except Exception:
+                _RAPID_OCR_INSTANCE = False
+        return _RAPID_OCR_INSTANCE if _RAPID_OCR_INSTANCE is not False else None
 
 def is_junk_icon_token(text: str, score: float = 1.0, allowed_target: str = "") -> bool:
     """
@@ -997,25 +1174,27 @@ def click_screen_element(target_text: str, button: str = "left", clicks: int = 1
     Supports Windows, macOS, and Linux with automatic window-cropping and high-speed recognition.
     """
     import os, time, platform, subprocess, difflib
-    configure_tesseract_environment()
-    
-    # Optional: Focus target application window first and retrieve its boundary
-    region = None
+    # Fast Tier 0: OS Native Accessibility Tree Lookup (<25ms, zero screenshot or OCR cost)
+    try:
+        from os_protocols import OSProtocols
+    except ImportError:
+        from os_protocol import OSProtocols
     if app_name:
-        sys_name = platform.system()
-        if sys_name == "Linux":
-            subprocess.run(["wmctrl", "-a", app_name], capture_output=True)
-        elif sys_name == "Darwin":
-            subprocess.run(["osascript", "-e", f'tell application "{app_name}" to activate'], capture_output=True)
-        elif sys_name == "Windows":
-            try:
-                import pygetwindow as gw
-                wins = gw.getWindowsWithTitle(app_name)
-                if wins: wins[0].activate()
-            except Exception:
-                pass
-        time.sleep(0.3)
-        region = get_app_window_region(app_name)
+        OSProtocols.focus_window(app_name)
+        time.sleep(0.15)
+    try:
+        ax_hit = OSProtocols.find_ui_element(target_text, app_name=app_name)
+        if ax_hit and "cx" in ax_hit and "cy" in ax_hit:
+            import pyautogui
+            cx, cy = int(ax_hit["cx"]), int(ax_hit["cy"])
+            pyautogui.moveTo(cx, cy, duration=0.12)
+            pyautogui.click(cx, cy, button=button, clicks=clicks)
+            return f"Successfully clicked element '{ax_hit.get('matched_text', target_text)}' at screen coordinates ({cx}, {cy}) via {ax_hit.get('engine', 'OS-AX')}."
+    except Exception:
+        pass
+
+    configure_tesseract_environment()
+    region = get_app_window_region(app_name) if app_name else None
         
     try:
         import mss, pyautogui

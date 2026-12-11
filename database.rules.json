@@ -9,6 +9,20 @@
         "billing": {
           ".read": "auth != null && auth.uid === $uid",
           ".write": false
+        },
+        "usage": {
+          ".read": "auth != null && auth.uid === $uid",
+          ".write": false
+        },
+        "personal_data": {
+          "settings": {
+            "sudo_password": {
+              ".validate": false
+            },
+            "password": {
+              ".validate": false
+            }
+          }
         }
       }
     },
@@ -16,16 +30,25 @@
       ".read": false,
       ".write": false,
       "$host_id": {
-        ".read": true,
+        ".read": "!$host_id.beginsWith('otp_')",
         "is_online": { ".write": true },
         "last_seen": { ".write": true },
         "tunnel_url": { ".write": true },
         "local_url": { ".write": true },
         "pc_name": { ".write": true },
-        "pair_token": { ".write": true },
         "wake_token": { ".write": true },
         "host_id": { ".write": true },
-        "settings": { ".write": true },
+        "pair_token": {
+          ".read": false,
+          ".write": false
+        },
+        "settings": {
+          ".write": "!$host_id.beginsWith('otp_')",
+          "sudo_password": { ".validate": false },
+          "password": { ".validate": false },
+          "api_key": { ".validate": false },
+          "code": { ".validate": false }
+        },
         "usage": {
           ".read": true,
           ".write": false
@@ -33,10 +56,8 @@
       }
     },
     "otps": {
-      "$email_key": {
-        ".read": true,
-        ".write": true
-      }
+      ".read": false,
+      ".write": false
     }
   }
 }

@@ -7,11 +7,15 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.environ.get("TILUX_USER_DATA_DIR") or BASE_DIR
 HISTORY_FILE = os.path.join(DATA_DIR, "chat_sessions.json")
 
+MAX_STORED_SESSIONS = 120
+KEEP_FULL_EVENTS_SESSIONS = 15
+
 class HistoryManager:
     def __init__(self, filepath=HISTORY_FILE):
         self.filepath = filepath
-        self.sessions = self._load()
         self.current_session_id = None
+        self.sessions = self._load()
+        self._prune_sessions()
 
     def _load(self):
         target = self.filepath
@@ -27,8 +31,37 @@ class HistoryManager:
                 print(f"[HistoryManager Load Error] {e}")
         return []
 
+    def _prune_sessions(self):
+        """Cap stored conversation count and trim verbose old tool event blobs to keep startup fast."""
+        if not isinstance(self.sessions, list):
+            self.sessions = []
+            return
+        if len(self.sessions) > MAX_STORED_SESSIONS:
+            cur_id = getattr(self, "current_session_id", None)
+            def _sort_key(s):
+                ts = float(s.get("updated_at_ts") or 0)
+                if ts > 1e11:
+                    ts /= 1000.0
+                return ts
+            self.sessions.sort(key=_sort_key, reverse=True)
+            kept = []
+            for idx, s in enumerate(self.sessions):
+                if idx < MAX_STORED_SESSIONS or (cur_id and s.get("id") == cur_id):
+                    kept.append(s)
+            self.sessions = kept
+
+        for idx, s in enumerate(self.sessions):
+            if idx >= KEEP_FULL_EVENTS_SESSIONS:
+                for msg in s.get("messages", []):
+                    ev_list = msg.get("events")
+                    if isinstance(ev_list, list) and ev_list:
+                        for ev in ev_list:
+                            if isinstance(ev, dict) and isinstance(ev.get("content"), str) and len(ev["content"]) > 600:
+                                ev["content"] = ev["content"][:400] + "... [archived]"
+
     def _save(self):
         try:
+            self._prune_sessions()
             with open(self.filepath, "w", encoding="utf-8") as f:
                 json.dump(self.sessions, f, indent=2, ensure_ascii=False)
         except Exception as e:

@@ -3,6 +3,9 @@ import sys
 import time
 import json
 import re
+import atexit
+import queue
+import threading
 import urllib.request
 import urllib.parse
 import tempfile
@@ -180,41 +183,6 @@ def surf_search(query: str, max_results: int = 5) -> dict:
         "duration_seconds": round(time.time() - t0, 3)
     }
 
-def surf_read(url: str, max_chars: int = 6000) -> dict:
-    """
-    Tier 1 Instant Web Page Reader (<1s):
-    Fetches raw HTML, strips noise, formats clean Markdown/text.
-    Falls back to sandboxed Playwright if JavaScript rendering is mandatory.
-    """
-    t0 = time.time()
-    url_clean = url.strip()
-    if not url_clean.startswith("http"):
-        url_clean = f"https://{url_clean}"
-        
-    req = urllib.request.Request(
-        url_clean,
-        headers={
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
-        }
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=8) as resp:
-            raw_html = resp.read().decode("utf-8", errors="ignore")
-            content = clean_html_to_markdown(raw_html, max_chars)
-            
-            # If substantial readable content is extracted, return instantly
-            if len(content.strip()) > 150:
-                return {
-                    "status": "success",
-                    "url": url_clean,
-                    "content": content,
-                    "length": len(content),
-                    "duration_seconds": round(time.time() - t0, 3)
-                }
-    except Exception:
-        pass
-
 def get_browser_user_data_dir(profile_name: str = "default") -> str:
     """
     Returns a persistent cross-platform directory for browser automation profiles.
@@ -230,7 +198,7 @@ def get_browser_user_data_dir(profile_name: str = "default") -> str:
     else:
         config_home = os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config"))
         base_dir = os.path.join(config_home, "tilux", "browser_profiles", safe_profile)
-        
+
     try:
         os.makedirs(base_dir, exist_ok=True)
         return base_dir
@@ -239,17 +207,88 @@ def get_browser_user_data_dir(profile_name: str = "default") -> str:
         os.makedirs(fallback, exist_ok=True)
         return fallback
 
-    # Tier 2 Fallback: Sandboxed Headless Playwright (Policy compliant: silent, persistent profile)
-    try:
+class _WarmBrowserManager:
+    """Thread-affine persistent Playwright worker keeping a warm headless context with idle shutdown."""
+
+    def __init__(self, idle_ttl_sec: float = 300.0):
+        self._idle_ttl = idle_ttl_sec
+        self._queue: queue.Queue = queue.Queue()
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self._pw_cm = None
+        self._pw = None
+        self._pw_mod_id: int | None = None
+        self._contexts: dict = {}
+        self._last_used = 0.0
+
+    def _ensure_worker_unlocked(self):
+        if self._thread is None or not self._thread.is_alive():
+            self._thread = threading.Thread(target=self._worker_loop, daemon=True)
+            self._thread.start()
+
+    def _close_all_in_worker(self):
+        for entry in list(self._contexts.values()):
+            try:
+                if not entry.get("is_cdp") and entry.get("context"):
+                    entry["context"].close()
+                elif entry.get("browser"):
+                    entry["browser"].close()
+            except Exception:
+                pass
+        self._contexts.clear()
+        if self._pw_cm is not None:
+            try:
+                self._pw_cm.__exit__(None, None, None)
+            except Exception:
+                pass
+        self._pw_cm = None
+        self._pw = None
+        self._pw_mod_id = None
+
+    def _ensure_playwright_in_worker(self):
         from playwright.sync_api import sync_playwright
-        user_data_dir = get_browser_user_data_dir("default")
-        
-        with sync_playwright() as p:
-            context = None
-            targets = get_browser_launch_targets()
-            for engine_type, extra_kwargs in targets:
+        mod_id = id(sync_playwright)
+        if self._pw is not None and self._pw_mod_id != mod_id:
+            self._close_all_in_worker()
+        if self._pw is None:
+            self._pw_cm = sync_playwright()
+            self._pw = self._pw_cm.__enter__()
+            self._pw_mod_id = mod_id
+
+    def _get_context_in_worker(self, profile_name: str, channel: str | None):
+        self._ensure_playwright_in_worker()
+        key = (profile_name or "default", channel or "")
+        cached = self._contexts.get(key)
+        if cached is not None:
+            ctx = cached.get("context")
+            try:
+                _ = ctx.pages
+                return cached
+            except Exception:
                 try:
-                    engine = getattr(p, engine_type)
+                    if not cached.get("is_cdp") and ctx:
+                        ctx.close()
+                except Exception:
+                    pass
+                self._contexts.pop(key, None)
+
+        browser = None
+        context = None
+        is_cdp = False
+        try:
+            with urllib.request.urlopen("http://localhost:9222/json/version", timeout=0.6) as cdp_check:
+                if cdp_check.status == 200:
+                    browser = self._pw.chromium.connect_over_cdp("http://localhost:9222")
+                    context = browser.contexts[0] if browser.contexts else browser.new_context()
+                    is_cdp = True
+        except Exception:
+            pass
+
+        if not context:
+            user_data_dir = get_browser_user_data_dir(profile_name)
+            for engine_type, extra_kwargs in get_browser_launch_targets(channel):
+                try:
+                    engine = getattr(self._pw, engine_type)
                     kwargs = {
                         "user_data_dir": user_data_dir,
                         "headless": True,
@@ -261,30 +300,159 @@ def get_browser_user_data_dir(profile_name: str = "default") -> str:
                         break
                 except Exception:
                     continue
-            page = context.pages[0] if context.pages else context.new_page()
-            
-            # Resource optimization: block media & font files to load 3x faster
-            def _filter_resources(route):
-                if route.request.resource_type in ["image", "media", "font"]:
-                    route.abort()
+
+        if not context:
+            raise RuntimeError("No compatible headless browser engine could be launched.")
+
+        entry = {"context": context, "browser": browser, "is_cdp": is_cdp}
+        self._contexts[key] = entry
+        return entry
+
+    def _run_task_in_worker(self, profile_name: str, channel: str | None, task_fn):
+        last_err = None
+        for attempt in range(2):
+            key = (profile_name or "default", channel or "")
+            entry = self._get_context_in_worker(profile_name, channel)
+            context = entry["context"]
+            page = None
+            created_page = False
+            try:
+                if entry.get("is_cdp") and context.pages:
+                    page = context.pages[0]
                 else:
-                    route.continue_()
-            page.route("**/*", _filter_resources)
-            
+                    page = context.new_page()
+                    created_page = True
+                def _filter_reqs(route):
+                    if route.request.resource_type in ["image", "media", "font"]:
+                        route.abort()
+                    else:
+                        route.continue_()
+                page.route("**/*", _filter_reqs)
+                self._last_used = time.monotonic()
+                return task_fn(page)
+            except Exception as err:
+                last_err = err
+                if attempt == 0:
+                    self._contexts.pop(key, None)
+                    try:
+                        if not entry.get("is_cdp") and context:
+                            context.close()
+                    except Exception:
+                        pass
+                    continue
+                raise
+            finally:
+                if created_page and page is not None:
+                    try:
+                        page.close()
+                    except Exception:
+                        pass
+                self._last_used = time.monotonic()
+        raise last_err
+
+    def _worker_loop(self):
+        while True:
+            try:
+                item = self._queue.get(timeout=20.0)
+            except queue.Empty:
+                if self._pw is not None and (time.monotonic() - self._last_used) >= self._idle_ttl:
+                    self._close_all_in_worker()
+                continue
+
+            kind, payload, resp_q = item
+            if kind == "close":
+                self._close_all_in_worker()
+                resp_q.put((True, None))
+                continue
+            try:
+                profile_name, channel, task_fn = payload
+                res = self._run_task_in_worker(profile_name, channel, task_fn)
+                resp_q.put((True, res))
+            except Exception as exc:
+                resp_q.put((False, exc))
+
+    def run_with_page(self, profile_name: str, channel: str | None, task_fn):
+        with self._lock:
+            self._ensure_worker_unlocked()
+        resp_q: queue.Queue = queue.Queue(maxsize=1)
+        self._queue.put(("run", (profile_name, channel, task_fn), resp_q))
+        ok, payload = resp_q.get(timeout=45.0)
+        if not ok:
+            raise payload
+        return payload
+
+    def close_all(self):
+        if self._thread is not None and self._thread.is_alive():
+            resp_q: queue.Queue = queue.Queue(maxsize=1)
+            self._queue.put(("close", None, resp_q))
+            try:
+                resp_q.get(timeout=5.0)
+            except queue.Empty:
+                pass
+
+
+_BROWSER_MANAGER = _WarmBrowserManager()
+
+
+def close_idle_browsers():
+    """Closes any warm persistent Playwright browser contexts cleanly."""
+    _BROWSER_MANAGER.close_all()
+
+
+atexit.register(close_idle_browsers)
+
+
+def surf_read(url: str, max_chars: int = 6000) -> dict:
+    """
+    Tier 1 Instant Web Page Reader (<1s):
+    Fetches raw HTML, strips noise, formats clean Markdown/text.
+    Falls back to the persistent warm Playwright browser if JS rendering is mandatory.
+    """
+    t0 = time.time()
+    url_clean = url.strip()
+    if not url_clean.startswith("http"):
+        url_clean = f"https://{url_clean}"
+
+    req = urllib.request.Request(
+        url_clean,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+        }
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            raw_html = resp.read().decode("utf-8", errors="ignore")
+            content = clean_html_to_markdown(raw_html, max_chars)
+
+            # If substantial readable content is extracted, return instantly
+            if len(content.strip()) > 150:
+                return {
+                    "status": "success",
+                    "url": url_clean,
+                    "content": content,
+                    "length": len(content),
+                    "duration_seconds": round(time.time() - t0, 3)
+                }
+    except Exception:
+        pass
+
+    # Tier 2 Fallback: Warm Persistent Headless Playwright (opens lightweight tab instead of cold launch)
+    try:
+        def _read_in_page(page):
             page.goto(url_clean, wait_until="domcontentloaded", timeout=12000)
-            rendered_html = page.content()
-            title = page.title()
-            context.close()
-            
-            md = clean_html_to_markdown(rendered_html, max_chars)
-            return {
-                "status": "success",
-                "url": url_clean,
-                "title": title,
-                "content": md,
-                "length": len(md),
-                "duration_seconds": round(time.time() - t0, 3)
-            }
+            return page.content(), page.title()
+
+        rendered_html, title = _BROWSER_MANAGER.run_with_page("default", None, _read_in_page)
+        md = clean_html_to_markdown(rendered_html, max_chars)
+        return {
+            "status": "success",
+            "url": url_clean,
+            "title": title,
+            "content": md,
+            "length": len(md),
+            "duration_seconds": round(time.time() - t0, 3)
+        }
     except Exception as pe:
         return {
             "status": "error",
@@ -296,83 +464,27 @@ def get_browser_user_data_dir(profile_name: str = "default") -> str:
 def surf_interact(url: str, steps: list = None, timeout_ms: int = 15000, profile_name: str = "default", channel: str = None) -> dict:
     """
     Tier 2 Fast Web Automation:
-    Executes form filling, clicking, and DOM inspection across Windows, macOS, and Linux.
-    Supports Chrome, Edge, Brave, Firefox, and Chromium.
-    Preserves all policies:
-      - Uses persistent profile directory so logins (Render, Vercel, etc.) stay logged in
-      - Silent background first (headless)
-      - Attaches to port 9222 CDP if active browser session is open
-      - Automatically detects installed Google Chrome, Microsoft Edge, Brave, or Firefox binaries
-      - Resource blocking (aborts images/fonts) for maximum interaction speed
+    Executes form filling, clicking, and DOM inspection across Windows, macOS, and Linux
+    using the persistent warm browser manager (reuses browser context & closes only its tab).
     """
     t0 = time.time()
     url_clean = url.strip() if url else ""
     if url_clean and not url_clean.startswith("http"):
         url_clean = f"https://{url_clean}"
-        
+
     steps = steps or []
-    try:
-        from playwright.sync_api import sync_playwright
-    except ImportError:
-        return {"status": "error", "message": "Playwright is not available in the current environment."}
-        
-    user_data_dir = get_browser_user_data_dir(profile_name)
-    
     executed_steps = []
     try:
-        with sync_playwright() as p:
-            browser = None
-            context = None
-            is_cdp = False
-            
-            # Fast-path: Check for active Chrome/Edge/Brave CDP on port 9222 (instant connection)
-            try:
-                import urllib.request
-                with urllib.request.urlopen("http://localhost:9222/json/version", timeout=0.8) as cdp_check:
-                    if cdp_check.status == 200:
-                        browser = p.chromium.connect_over_cdp("http://localhost:9222")
-                        context = browser.contexts[0] if browser.contexts else browser.new_context()
-                        is_cdp = True
-            except Exception:
-                pass
-                
-            if not context:
-                targets = get_browser_launch_targets(channel)
-                for engine_type, extra_kwargs in targets:
-                    try:
-                        engine = getattr(p, engine_type)
-                        kwargs = {
-                            "user_data_dir": user_data_dir,
-                            "headless": True,
-                            "args": ["--disable-blink-features=AutomationControlled", "--no-sandbox", "--disable-dev-shm-usage"] if engine_type == "chromium" else ["--no-sandbox"]
-                        }
-                        kwargs.update(extra_kwargs)
-                        context = engine.launch_persistent_context(**kwargs)
-                        if context:
-                            break
-                    except Exception:
-                        continue
-                
-            page = context.pages[0] if context.pages else context.new_page()
-            
-            # Resource optimization: block non-essential media & fonts
-            def _filter_reqs(route):
-                if route.request.resource_type in ["image", "media", "font"]:
-                    route.abort()
-                else:
-                    route.continue_()
-            page.route("**/*", _filter_reqs)
-            
+        def _interact_in_page(page):
             if url_clean:
                 page.goto(url_clean, wait_until="domcontentloaded", timeout=timeout_ms)
                 executed_steps.append(f"Navigated to {url_clean}")
-                
-            # Execute batched interaction steps
+
             for step in steps:
                 stype = step.get("type", "").lower().strip()
                 selector = step.get("selector", "")
                 val = step.get("value", "")
-                
+
                 if stype in ["click", "press_button"]:
                     page.locator(selector).first.click(timeout=8000)
                     executed_steps.append(f"Clicked: {selector}")
@@ -389,11 +501,10 @@ def surf_interact(url: str, steps: list = None, timeout_ms: int = 15000, profile
                 elif stype == "wait_selector":
                     page.wait_for_selector(selector, timeout=8000)
                     executed_steps.append(f"Waited for selector: {selector}")
-                    
+
             title = page.title()
             current_url = page.url
-            
-            # Extract actionable elements (interactive overview without vision OCR)
+
             interactive_elements = page.eval_on_selector_all(
                 "button, input, select, textarea, a[href]",
                 """elements => elements.slice(0, 30).map(e => ({
@@ -405,10 +516,6 @@ def surf_interact(url: str, steps: list = None, timeout_ms: int = 15000, profile
                     href: e.href || ''
                 }))"""
             )
-            
-            if not is_cdp:
-                context.close()
-                
             return {
                 "status": "success",
                 "title": title,
@@ -417,6 +524,8 @@ def surf_interact(url: str, steps: list = None, timeout_ms: int = 15000, profile
                 "interactive_elements": interactive_elements,
                 "duration_seconds": round(time.time() - t0, 3)
             }
+
+        return _BROWSER_MANAGER.run_with_page(profile_name, channel, _interact_in_page)
     except Exception as e:
         return {
             "status": "error",

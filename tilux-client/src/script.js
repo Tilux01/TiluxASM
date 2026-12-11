@@ -3,10 +3,135 @@ let selectedFiles = [];
 let selectedTopupAmount = 1;
 let selectedGatewayName = 'paystack';
 let currentBillingData = null;
+const _activePreviewBlobUrls = [];
+const _activeChatBlobUrls = [];
+
+function revokeBlobList(list) {
+    while (list.length > 0) {
+        const url = list.pop();
+        try { URL.revokeObjectURL(url); } catch (_) {}
+    }
+}
+
+window.showTiluxConfirm = function(message, title = 'Confirm Action') {
+    return new Promise((resolve) => {
+        const modal = document.getElementById('tiluxConfirmModal');
+        const titleEl = document.getElementById('tiluxConfirmTitle');
+        const msgEl = document.getElementById('tiluxConfirmMessage');
+        const okBtn = document.getElementById('tiluxConfirmOkBtn');
+        const cancelBtn = document.getElementById('tiluxConfirmCancelBtn');
+
+        if (!modal || !okBtn || !cancelBtn) {
+            resolve(window.confirm(message));
+            return;
+        }
+        if (titleEl) titleEl.textContent = title;
+        if (msgEl) msgEl.textContent = message;
+        modal.classList.remove('hidden');
+
+        const cleanup = (result) => {
+            modal.classList.add('hidden');
+            okBtn.removeEventListener('click', onOk);
+            cancelBtn.removeEventListener('click', onCancel);
+            modal.removeEventListener('click', onBackdrop);
+            resolve(result);
+        };
+        const onOk = () => cleanup(true);
+        const onCancel = () => cleanup(false);
+        const onBackdrop = (e) => {
+            if (e.target === modal) cleanup(false);
+        };
+        okBtn.addEventListener('click', onOk);
+        cancelBtn.addEventListener('click', onCancel);
+        modal.addEventListener('click', onBackdrop);
+    });
+};
+
+function escapeHtml(str) {
+    return String(str ?? '').replace(/[&<>"']/g, (ch) => ({
+        '&': '&amp;',
+        '<': '&lt;',
+        '>': '&gt;',
+        '"': '&quot;',
+        "'": '&#39;'
+    }[ch]));
+}
+
+function sanitizeRenderedHtml(htmlStr) {
+    const tpl = document.createElement('template');
+    tpl.innerHTML = String(htmlStr || '');
+    const blockedTags = new Set(['SCRIPT', 'IFRAME', 'OBJECT', 'EMBED', 'STYLE', 'LINK', 'META', 'BASE', 'FORM']);
+    tpl.content.querySelectorAll('*').forEach((el) => {
+        if (blockedTags.has(el.tagName)) {
+            el.remove();
+            return;
+        }
+        Array.from(el.attributes).forEach((attr) => {
+            const name = attr.name.toLowerCase();
+            const val = (attr.value || '').trim();
+            if (name.startsWith('on') || name === 'srcdoc') {
+                el.removeAttribute(attr.name);
+            } else if ((name === 'href' || name === 'src' || name === 'action') && /^(?:javascript|vbscript|data\s*:\s*text\/html)/i.test(val)) {
+                el.removeAttribute(attr.name);
+            }
+        });
+    });
+    return tpl.innerHTML;
+}
+
+if (typeof io !== 'undefined') {
+    try {
+        const socket = io('http://127.0.0.1:8932', { reconnection: true, reconnectionAttempts: Infinity, reconnectionDelay: 1000 });
+        window.socket = socket;
+        socket.on('token_usage_update', (data) => {
+            updateWalletModalUI(data);
+        });
+        socket.on('system_notices_update', (summary) => {
+            if (typeof window.renderSystemNoticesUI === 'function') {
+                window.renderSystemNoticesUI(summary);
+            }
+        });
+        socket.on('agent_events', (data) => {
+            if (data && data.events && window._activeDesktopAiMessage) {
+                window._activeDesktopAiMessage.updateEvents(data.events);
+            }
+        });
+        socket.on('agent_token', (data) => {
+            if (!data || typeof data.text !== 'string') return;
+            if (window._activeDesktopAiMessage && typeof window._activeDesktopAiMessage.setStreamingText === 'function') {
+                if (typeof currentSessionId === 'undefined' || !currentSessionId || !data.session_id || data.session_id === currentSessionId) {
+                    window._activeDesktopAiMessage.setStreamingText(data.text);
+                }
+            }
+        });
+        socket.on('wake_word_detected', () => {
+            try { socket.emit('ack_wake_word', {}); } catch (_) {}
+            if (window.electronAPI && window.electronAPI.showWakePopup) {
+                window.electronAPI.showWakePopup();
+            }
+        });
+        socket.on('open_chat_with_prompt', (data) => {
+            if (!data || !data.prompt) return;
+            try { socket.emit('ack_wake_word', { clear_open_chat: true }); } catch (_) {}
+            if (window.electronAPI && window.electronAPI.openChatWithPrompt) {
+                window.electronAPI.openChatWithPrompt(data.prompt);
+            }
+            const field = document.getElementById('user-input') || document.getElementById('chatInput');
+            if (field) field.value = data.prompt;
+            if (typeof window._dispatchDesktopChatText === 'function') {
+                window._dispatchDesktopChatText(data.prompt);
+            }
+        });
+    } catch(e) {}
+}
 
 function openWalletModal() {
     const modal = document.getElementById('walletModal');
     if (modal) modal.classList.remove('hidden');
+    const verifyBtn = document.getElementById('btnManualVerifyPay');
+    if (verifyBtn) {
+        verifyBtn.style.display = window._pendingPaymentRef ? 'flex' : 'none';
+    }
     fetchBillingData();
 }
 
@@ -65,7 +190,7 @@ function updateWalletModalUI(data) {
     
     if (data.is_free_trial) {
         const hoursLeft = data.remaining_trial_hours !== undefined ? data.remaining_trial_hours : 24;
-        const trialRem = data.trial_remaining_usd !== undefined ? '$' + Number(data.trial_remaining_usd).toFixed(2) : '$1.00';
+        const trialRem = data.trial_remaining_usd !== undefined ? '$' + Number(data.trial_remaining_usd).toFixed(2) : '$0.20';
         if (billingTrialText) billingTrialText.textContent = `Trial: ${trialRem} (${hoursLeft}h)`;
     } else {
         const balance = (data.wallet_balance_usd !== undefined) ? '$' + Number(data.wallet_balance_usd).toFixed(2) : '$0.00';
@@ -76,10 +201,10 @@ function updateWalletModalUI(data) {
     const trialPillLabel = document.getElementById('modalTrialPillLabel');
     if (trialPillLabel) {
         if (data.is_free_trial) {
-            const trialRem = data.trial_remaining_usd !== undefined ? '$' + Number(data.trial_remaining_usd).toFixed(2) : '$1.00';
-            trialPillLabel.textContent = `24h Free Trial (${trialRem} of $1.00 · ${data.remaining_trial_hours || 24}h)`;
+            const trialRem = data.trial_remaining_usd !== undefined ? '$' + Number(data.trial_remaining_usd).toFixed(2) : '$0.20';
+            trialPillLabel.textContent = `24h Free Trial (${trialRem} of $0.20 · ${data.remaining_trial_hours || 24}h)`;
         } else if (data.remaining_trial_seconds > 0) {
-            trialPillLabel.textContent = `Trial $1.00 Limit Reached`;
+            trialPillLabel.textContent = `Trial $0.20 Limit Reached`;
         } else {
             trialPillLabel.textContent = `Pay-As-You-Go Billing Active`;
         }
@@ -105,7 +230,7 @@ function updateWalletModalUI(data) {
                 <div class="history-item-card">
                     <div>
                         <strong style="color: #10b981;">+$${Number(item.amount_usd).toFixed(2)} USD</strong>
-                        <span class="history-gateway-badge">${item.gateway}</span>
+                        <span class="history-gateway-badge">${escapeHtml(item.gateway || 'paystack')}</span>
                     </div>
                     <div style="font-size: 11px; color: #a1a1aa;">
                         ${new Date(item.timestamp * 1000).toLocaleDateString()} ${new Date(item.timestamp * 1000).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'})}
@@ -167,13 +292,22 @@ async function executePayment() {
             const payWindow = window.open(data.checkout_url, '_blank', 'width=600,height=700');
 
             const verifyRef = data.reference;
+            window._pendingPaymentRef = {
+                gateway: selectedGatewayName,
+                reference: verifyRef,
+                email: email
+            };
+            const manualVerifyBtn = document.getElementById('btnManualVerifyPay');
+            if (manualVerifyBtn) manualVerifyBtn.style.display = 'flex';
+
             let pollAttempts = 0;
             const pollInterval = setInterval(async () => {
                 pollAttempts++;
-                if (pollAttempts > 30) {
+                if (pollAttempts > 60) {
                     clearInterval(pollInterval);
                     if (btnPay) btnPay.disabled = false;
                     updatePayButtonText();
+                    if (window.showToast) window.showToast('Checkout awaiting confirmation. Click "Verify Last Payment" after paying.', 'info');
                     return;
                 }
                 try {
@@ -183,17 +317,18 @@ async function executePayment() {
                         body: JSON.stringify({
                             gateway: selectedGatewayName,
                             reference: verifyRef,
-                            amount_usd: selectedTopupAmount,
                             email: email
                         })
                     });
                     const vData = await vRes.json();
                     if (vData.status === 'success' && vData.billing) {
                         clearInterval(pollInterval);
-                        if (payWindow && !payWindow.closed) payWindow.close();
+                        window._pendingPaymentRef = null;
+                        if (manualVerifyBtn) manualVerifyBtn.style.display = 'none';
+                        try { if (payWindow && !payWindow.closed) payWindow.close(); } catch (_) {}
                         updateWalletModalUI(vData.billing);
-                        if (window.showToast) window.showToast(`🎉 Success! $${selectedTopupAmount.toFixed(2)} added to wallet.`, 'success');
-                        else alert(`🎉 Success! $${selectedTopupAmount.toFixed(2)} added to wallet.`);
+                        if (window.showToast) window.showToast(`Success! Balance updated.`, 'success');
+                        else alert(`Success! Balance updated.`);
                         if (btnPay) btnPay.disabled = false;
                         updatePayButtonText();
                     }
@@ -213,11 +348,43 @@ async function executePayment() {
     }
 }
 
+window.manualVerifyPayment = async function() {
+    const pending = window._pendingPaymentRef;
+    const btn = document.getElementById('btnManualVerifyPay');
+    if (!pending) {
+        await fetchBillingData();
+        if (window.showToast) window.showToast('Refreshed wallet balance from server.', 'info');
+        return;
+    }
+    if (btn) btn.disabled = true;
+    try {
+        const vRes = await fetch('http://127.0.0.1:8932/api/payment/verify', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(pending)
+        });
+        const vData = await vRes.json();
+        if (vData.status === 'success' && vData.billing) {
+            window._pendingPaymentRef = null;
+            if (btn) btn.style.display = 'none';
+            updateWalletModalUI(vData.billing);
+            if (window.showToast) window.showToast('Payment verified! Balance updated.', 'success');
+        } else {
+            if (window.showToast) window.showToast(vData.message || 'Payment not confirmed yet. Retry in a moment.', 'info');
+        }
+    } catch (err) {
+        if (window.showToast) window.showToast('Verification failed: ' + err.message, 'error');
+    } finally {
+        if (btn) btn.disabled = false;
+    }
+};
+
 function updateDesktopBillingStatus() {
     if (document.hidden) return;
     fetchBillingData();
 }
-setInterval(updateDesktopBillingStatus, 5000);
+// Live billing updates arrive over Socket.IO token_usage_update; keep a low-frequency 60s safety sync
+setInterval(updateDesktopBillingStatus, 60000);
 updateDesktopBillingStatus();
 
 document.addEventListener('DOMContentLoaded', () => {
@@ -303,6 +470,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function renderPreviews() {
         if (!previewContainer) return;
+        revokeBlobList(_activePreviewBlobUrls);
         previewContainer.innerHTML = '';
         selectedFiles.forEach((file, index) => {
             const item = document.createElement('div');
@@ -310,7 +478,9 @@ document.addEventListener('DOMContentLoaded', () => {
             
             if (file.type.startsWith('image/')) {
                 const img = document.createElement('img');
-                img.src = URL.createObjectURL(file);
+                const blobUrl = URL.createObjectURL(file);
+                _activePreviewBlobUrls.push(blobUrl);
+                img.src = blobUrl;
                 item.appendChild(img);
             } else {
                 const icon = document.createElement('i');
@@ -370,16 +540,18 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }
 
-    function addMessage(sender, text, attachmentsHtml = null, workedFor = null) {
+    function addMessage(sender, text, attachmentsHtml = null, workedFor = null, rawPromptOverride = null, serverIndex = null) {
         const msgDiv = document.createElement('div');
         msgDiv.className = `message ${sender.toLowerCase()}`;
+        const domMsgIndex = (serverIndex !== null && serverIndex !== undefined)
+            ? serverIndex
+            : chatHistory.querySelectorAll('.message').length;
+        msgDiv.dataset.msgIndex = String(domMsgIndex);
         
         if (attachmentsHtml) {
             const attContainer = document.createElement('div');
-            attContainer.innerHTML = attachmentsHtml;
-            // The HTML already contains <div class="chat-attachment-container">...</div>
-            // so we just append it directly before the text block
-            msgDiv.appendChild(attContainer.firstChild); 
+            attContainer.innerHTML = sanitizeRenderedHtml(attachmentsHtml);
+            if (attContainer.firstChild) msgDiv.appendChild(attContainer.firstChild); 
         }
 
         if (text && text.trim() !== '') {
@@ -389,18 +561,22 @@ document.addEventListener('DOMContentLoaded', () => {
             
             const textDiv = document.createElement('div');
             textDiv.style.paddingRight = sender.toLowerCase() === 'user' ? '56px' : '24px';
-            textDiv.innerHTML = text;
+            if (sender.toLowerCase() === 'user') {
+                textDiv.innerHTML = escapeHtml(rawPromptOverride !== null ? rawPromptOverride : text).replace(/\n/g, '<br>');
+            } else {
+                textDiv.innerHTML = sanitizeRenderedHtml(text);
+            }
             contentDiv.appendChild(textDiv);
 
             if (workedFor && sender.toLowerCase() === 'ai') {
                 const workedDiv = document.createElement('div');
                 workedDiv.className = 'worked-for-container';
-                workedDiv.innerHTML = `<span class="worked-for-badge"><i class="fa-solid fa-clock"></i> Worked for ${workedFor}</span>`;
+                workedDiv.innerHTML = `<span class="worked-for-badge"><i class="fa-solid fa-clock"></i> Worked for ${escapeHtml(workedFor)}</span>`;
                 contentDiv.appendChild(workedDiv);
             }
             
             if (sender.toLowerCase() === 'user') {
-                msgDiv.dataset.rawPrompt = text;
+                msgDiv.dataset.rawPrompt = rawPromptOverride !== null ? rawPromptOverride : text;
                 const editBtn = document.createElement('button');
                 editBtn.className = 'msg-edit-btn-icon';
                 editBtn.title = 'Edit prompt';
@@ -499,7 +675,8 @@ document.addEventListener('DOMContentLoaded', () => {
     async function triggerPromptEdit(msgDiv, newPrompt) {
         if (isSubmitting || isProcessingText) return;
         const allMsgs = Array.from(chatHistory.querySelectorAll('.message'));
-        const editIndex = allMsgs.indexOf(msgDiv);
+        const parsedIdx = parseInt(msgDiv.dataset.msgIndex || '', 10);
+        const editIndex = Number.isInteger(parsedIdx) && parsedIdx >= 0 ? parsedIdx : allMsgs.indexOf(msgDiv);
         if (editIndex === -1) return;
 
         let current = msgDiv;
@@ -560,8 +737,8 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!text) return '';
         // Sanitize em dashes, en dashes, horizontal bars, and html entities globally
         let sanitized = String(text).trim().replace(/[—–―⸺⸻]/g, '-').replace(/&(?:mdash|ndash|#8212|#8211|#x2014|#x2013);/gi, '-');
-        let parsed = typeof marked !== 'undefined' ? marked.parse(sanitized) : sanitized;
-        parsed = String(parsed).trim().replace(/(<p>\s*(<br\s*\/?>)?\s*<\/p>|<br\s*\/?>|\s)+$/gi, '').trim();
+        let parsed = typeof marked !== 'undefined' ? marked.parse(sanitized) : escapeHtml(sanitized).replace(/\n/g, '<br>');
+        parsed = sanitizeRenderedHtml(String(parsed).trim().replace(/(<p>\s*(<br\s*\/?>)?\s*<\/p>|<br\s*\/?>|\s)+$/gi, '').trim());
         const hostPrefix = 'http://127.0.0.1:8932';
         return parsed.replace(/src=["'](file:\/\/[^"']+|\/[^"']+|[A-Za-z]:\\[^"']+|[^\s"']+\.(?:png|jpg|jpeg|webp|gif|svg))["']/gi, (match, p1) => {
             if (p1.startsWith('http://') || p1.startsWith('https://') || p1.startsWith('data:')) {
@@ -650,8 +827,34 @@ document.addEventListener('DOMContentLoaded', () => {
         msgDiv.appendChild(contentDiv);
         chatHistory.appendChild(msgDiv);
         smartScrollToBottom(true);
-        
+
+        let pendingStreamText = null;
+        let streamRenderTimer = null;
+        const cancelPendingStreamRender = () => {
+            if (streamRenderTimer) {
+                clearTimeout(streamRenderTimer);
+                streamRenderTimer = null;
+            }
+            pendingStreamText = null;
+        };
+
         return {
+            setStreamingText: function(partialText) {
+                pendingStreamText = partialText;
+                if (streamRenderTimer) return;
+                streamRenderTimer = setTimeout(() => {
+                    streamRenderTimer = null;
+                    if (pendingStreamText === null) return;
+                    const textToRender = pendingStreamText;
+                    const initEl = document.getElementById(`event-${loadingId}-init`);
+                    if (initEl) initEl.remove();
+                    const textResponse = document.getElementById(`text-response-${loadingId}`);
+                    if (textResponse) {
+                        textResponse.innerHTML = formatMarkdownAndProxyImages(textToRender);
+                    }
+                    smartScrollToBottom(false);
+                }, 50);
+            },
             updateEvents: function(events) {
                 const container = document.getElementById(`events-container-${loadingId}`);
                 if (!container || !events || events.length === 0) return;
@@ -722,6 +925,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 }
             },
             setReply: function(text, workedFor) {
+                cancelPendingStreamRender();
                 const container = document.getElementById(`events-container-${loadingId}`);
                 if (container) {
                     // Hide intermediate thinking and command steps once final response is given
@@ -754,6 +958,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 smartScrollToBottom(false);
             },
             setError: function(text) {
+                cancelPendingStreamRender();
                 const container = document.getElementById(`events-container-${loadingId}`);
                 if (container) {
                     container.innerHTML = '';
@@ -816,6 +1021,17 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     async function sendText(isVoice = false, overrideText = null, editIndex = null) {
+        if (!window.currentUser) {
+            showAuthOverlay();
+            if (typeof showToast === 'function') {
+                showToast("Authentication required: Please log in to your account to send messages.", "error");
+            }
+            if (inputField) {
+                inputField.disabled = true;
+                inputField.placeholder = "Authentication required: Please sign in...";
+            }
+            return;
+        }
         if (isSubmitting || isProcessingText) return;
         const text = overrideText !== null ? overrideText.trim() : inputField.value.trim();
         if (!text && selectedFiles.length === 0) return;
@@ -845,9 +1061,11 @@ document.addEventListener('DOMContentLoaded', () => {
         let attachmentHtml = '';
         selectedFiles.forEach(file => {
             if (file.type.startsWith('image/')) {
-                attachmentHtml += `<img src="${URL.createObjectURL(file)}" class="chat-attachment-img">`;
+                const chatBlobUrl = URL.createObjectURL(file);
+                _activeChatBlobUrls.push(chatBlobUrl);
+                attachmentHtml += `<img src="${chatBlobUrl}" class="chat-attachment-img">`;
             } else {
-                attachmentHtml += `<div style="background: rgba(255,255,255,0.1); padding: 8px; border-radius: 6px; margin-top: 10px; font-size: 12px;"><i class="fa-solid fa-file-lines"></i> ${file.name}</div>`;
+                attachmentHtml += `<div style="background: rgba(255,255,255,0.1); padding: 8px; border-radius: 6px; margin-top: 10px; font-size: 12px;"><i class="fa-solid fa-file-lines"></i> ${escapeHtml(file.name)}</div>`;
             }
         });
         
@@ -857,11 +1075,16 @@ document.addEventListener('DOMContentLoaded', () => {
         const loadingId = Date.now();
         const aiMessage = createAiMessage(loadingId);
         currentAiMessage = aiMessage;
+        window._activeDesktopAiMessage = aiMessage;
 
+        // Real-time agent events arrive over Socket.IO; only poll HTTP status as a fallback when socket is disconnected
         let pollStatus = true;
         statusInterval = setInterval(async () => {
             if (!pollStatus) {
                 if (statusInterval) clearInterval(statusInterval);
+                return;
+            }
+            if (window.socket && window.socket.connected) {
                 return;
             }
             try {
@@ -873,7 +1096,7 @@ document.addEventListener('DOMContentLoaded', () => {
             } catch (e) {
                 // ignore
             }
-        }, 500);
+        }, 1200);
 
         try {
             currentAbortController = new AbortController();
@@ -893,6 +1116,7 @@ document.addEventListener('DOMContentLoaded', () => {
             });
             
             // clear attachments after sending
+            revokeBlobList(_activePreviewBlobUrls);
             selectedFiles = [];
             if (document.getElementById('attachment-preview-container')) {
                 document.getElementById('attachment-preview-container').innerHTML = '';
@@ -908,6 +1132,10 @@ document.addEventListener('DOMContentLoaded', () => {
             if (data.session_id) {
                 currentSessionId = data.session_id;
                 fetchDesktopHistory();
+            }
+
+            if (data.billing) {
+                updateWalletModalUI(data.billing);
             }
 
             if (data.events) {
@@ -928,6 +1156,7 @@ document.addEventListener('DOMContentLoaded', () => {
             }
         } finally {
             pollStatus = false;
+            window._activeDesktopAiMessage = null;
             if (statusInterval) {
                 clearInterval(statusInterval);
                 statusInterval = null;
@@ -935,15 +1164,20 @@ document.addEventListener('DOMContentLoaded', () => {
             
             isSubmitting = false;
             isProcessingText = false;
-            inputField.disabled = false;
+            if (window.currentUser) {
+                inputField.disabled = false;
+                inputField.placeholder = "Ask Anything...";
+                inputField.focus();
+            } else {
+                inputField.disabled = true;
+                inputField.placeholder = "Authentication required: Please sign in...";
+            }
             
             const sendIcon = document.getElementById('send-icon');
             if (sendIcon) {
                 sendIcon.className = 'fa-solid fa-arrow-up';
                 sendIcon.style.color = '';
             }
-            
-            inputField.focus();
         }
     }
 
@@ -1177,6 +1411,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // New Functionalities
     window.clearChat = async function() {
+        revokeBlobList(_activeChatBlobUrls);
         chatHistory.innerHTML = "";
         try {
             await fetch('http://127.0.0.1:8932/api/history/new', { method: 'POST' });
@@ -1338,11 +1573,208 @@ document.addEventListener('DOMContentLoaded', () => {
             chatContainer.style.display = 'none';
             settingsView.style.display = 'block';
             loadSettings();
+            loadSystemNotices(false);
         } else {
             settingsView.style.display = 'none';
             chatContainer.style.display = 'flex';
         }
     };
+
+    let _latestDownloadUrl = '';
+
+    window.renderSystemNoticesUI = function(summary) {
+        if (!summary || typeof summary !== 'object') return;
+        const badge = document.getElementById('settings-notifier-badge');
+        const verPill = document.getElementById('app-version-pill');
+        const aiPill = document.getElementById('health-ai-pill');
+        const micPill = document.getElementById('health-mic-pill');
+        const tunPill = document.getElementById('health-tunnel-pill');
+        const updBanner = document.getElementById('update-available-banner');
+        const updTitle = document.getElementById('update-banner-title');
+        const updNotes = document.getElementById('update-banner-notes');
+        const feed = document.getElementById('system-notices-feed');
+        const clearBtn = document.getElementById('btnClearNotices');
+
+        if (verPill && summary.version) {
+            verPill.textContent = `v${summary.version}`;
+        }
+
+        const upd = summary.update_info || {};
+        const hasUpdate = Boolean(upd.has_update);
+        if (updBanner) {
+            if (hasUpdate) {
+                updBanner.style.display = 'flex';
+                _latestDownloadUrl = upd.download_url || '';
+                if (updTitle) updTitle.textContent = `Update Ready: v${upd.latest_version} (${summary.os || ''} ${summary.arch || ''})`;
+                if (updNotes) updNotes.textContent = upd.release_notes || 'Bug fixes, performance enhancements, and stability improvements.';
+            } else {
+                updBanner.style.display = 'none';
+                _latestDownloadUrl = '';
+            }
+        }
+
+        const health = summary.health || {};
+        if (aiPill) {
+            const ok = (health.ai_service || 'operational') === 'operational';
+            aiPill.className = `health-chip ${ok ? 'ok' : 'warn'}`;
+            aiPill.innerHTML = `<i class="fa-solid fa-brain"></i> AI: ${escapeHtml(ok ? 'Operational' : (health.ai_service === 'maintenance' ? 'Maintenance' : 'Issue Detected'))}`;
+        }
+        if (micPill) {
+            const ww = String(health.wake_word || 'stopped');
+            const ok = ww === 'listening' || ww === 'paused';
+            micPill.className = `health-chip ${ok ? 'ok' : 'warn'}`;
+            micPill.innerHTML = `<i class="fa-solid fa-microphone"></i> Wake Word: ${escapeHtml(ww.slice(0, 42))}`;
+        }
+        if (tunPill) {
+            const ok = Boolean(health.tunnel_connected);
+            tunPill.className = `health-chip ${ok ? 'ok' : ''}`;
+            tunPill.innerHTML = `<i class="fa-solid fa-globe"></i> Remote: ${escapeHtml(ok ? 'Tunnel Online' : 'LAN Only / Reconnecting')}`;
+        }
+
+        const localNotices = Array.isArray(summary.notices) ? summary.notices : [];
+
+        if (clearBtn) {
+            clearBtn.style.display = localNotices.length > 0 ? 'inline-flex' : 'none';
+        }
+
+        if (feed) {
+            if (localNotices.length === 0) {
+                feed.innerHTML = `<div style="font-size: 12px; color: #71717a;">${hasUpdate ? 'A new release is ready above.' : 'Everything is up to date. No active errors or alerts.'}</div>`;
+            } else {
+                feed.innerHTML = localNotices.map(item => {
+                    const lvl = (item.level || 'info').toLowerCase();
+                    const cls = (lvl === 'error' || lvl === 'warning' || lvl === 'info') ? lvl : 'info';
+                    const color = cls === 'error' ? '#fca5a5' : (cls === 'warning' ? '#fcd34d' : '#67e8f9');
+                    return `<div class="notice-item ${cls}">
+                        <div style="display:flex;justify-content:space-between;gap:8px;margin-bottom:3px;">
+                            <strong style="color:${color};">${escapeHtml(item.title || 'Notice')}</strong>
+                            <span style="color:#71717a;font-size:11px;">${escapeHtml(item.time_label || '')}</span>
+                        </div>
+                        <div style="color:#d4d4d8;line-height:1.4;">${escapeHtml(item.message || '')}</div>
+                    </div>`;
+                }).join('');
+            }
+        }
+
+        if (badge) {
+            const count = Number(summary.unread_count || 0) + (hasUpdate ? 1 : 0);
+            if (count > 0 || summary.has_alert) {
+                badge.style.display = 'inline-flex';
+                badge.textContent = count > 0 ? String(count > 9 ? '9+' : count) : '!';
+                badge.classList.toggle('is-update', hasUpdate && count === 1);
+            } else {
+                badge.style.display = 'none';
+            }
+        }
+    };
+
+    async function loadSystemNotices(force = false) {
+        try {
+            const res = await fetch(`http://127.0.0.1:8932/api/system_notices${force ? '?force=1' : ''}`, { cache: 'no-store' });
+            if (!res.ok) return null;
+            const summary = await res.json();
+            window.renderSystemNoticesUI(summary);
+            if (settingsOpen && Number(summary.unread_count || 0) > 0) {
+                fetch('http://127.0.0.1:8932/api/system_notices/clear', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ action: 'mark_read' })
+                }).catch(() => {});
+            }
+            return summary;
+        } catch (_) {
+            return null;
+        }
+    }
+
+    window.checkAppUpdates = async function(force = true) {
+        const btn = document.getElementById('btnCheckUpdates');
+        if (btn) btn.disabled = true;
+        const summary = await loadSystemNotices(force);
+        if (btn) btn.disabled = false;
+        if (summary && summary.update_info) {
+            if (summary.update_info.has_update) {
+                showToast(`New version v${summary.update_info.latest_version} is available!`, 'info');
+            } else if (summary.update_info.status === 'ok') {
+                showToast(`You are on the latest version (v${summary.version}).`, 'success');
+            } else {
+                showToast('Could not reach update server right now.', 'info');
+            }
+        }
+    };
+
+    window.clearSystemNotices = async function() {
+        try {
+            const res = await fetch('http://127.0.0.1:8932/api/system_notices/clear', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ action: 'clear' })
+            });
+            const data = await res.json();
+            if (data && data.summary) window.renderSystemNoticesUI(data.summary);
+        } catch (_) {}
+    };
+
+    window.openUpdateDownload = async function() {
+        if (!_latestDownloadUrl) return;
+        const btn = document.getElementById('btnDownloadUpdate');
+        const progWrap = document.getElementById('update-download-progress-wrap');
+        const progFill = document.getElementById('update-progress-fill');
+        const progLabel = document.getElementById('update-progress-label');
+
+        if (window.electronAPI && typeof window.electronAPI.downloadAndOpenUpdate === 'function') {
+            if (btn) btn.disabled = true;
+            if (progWrap) progWrap.style.display = 'block';
+            if (progFill) progFill.style.width = '8%';
+            if (progLabel) progLabel.textContent = 'Connecting to GitHub Release...';
+            try {
+                const res = await window.electronAPI.downloadAndOpenUpdate(_latestDownloadUrl);
+                if (res && res.status === 'opened_installer') {
+                    if (progFill) progFill.style.width = '100%';
+                    if (progLabel) progLabel.textContent = 'Download complete — launching installer.';
+                    showToast('Update downloaded. Follow installer prompts to finish updating.', 'success');
+                } else if (res && res.status === 'downloaded') {
+                    if (progFill) progFill.style.width = '100%';
+                    if (progLabel) progLabel.textContent = `Saved to Downloads: ${res.path || ''}`;
+                    showToast('Update installer saved to your Downloads folder.', 'success');
+                } else if (res && res.status === 'opened_browser') {
+                    if (progWrap) progWrap.style.display = 'none';
+                    showToast('Opened release page in browser.', 'info');
+                } else {
+                    if (progWrap) progWrap.style.display = 'none';
+                    showToast((res && res.message) ? res.message : 'Download failed; opening release page.', 'info');
+                    window.open(_latestDownloadUrl, '_blank');
+                }
+            } catch (_) {
+                if (progWrap) progWrap.style.display = 'none';
+                window.open(_latestDownloadUrl, '_blank');
+            } finally {
+                if (btn) btn.disabled = false;
+            }
+            return;
+        }
+        window.open(_latestDownloadUrl, '_blank');
+    };
+
+    if (window.electronAPI && typeof window.electronAPI.onUpdateDownloadProgress === 'function') {
+        window.electronAPI.onUpdateDownloadProgress((info) => {
+            const progWrap = document.getElementById('update-download-progress-wrap');
+            const progFill = document.getElementById('update-progress-fill');
+            const progLabel = document.getElementById('update-progress-label');
+            if (!progWrap) return;
+            progWrap.style.display = 'block';
+            if (progFill && typeof info.percent === 'number') {
+                progFill.style.width = `${info.percent}%`;
+            }
+            if (progLabel) {
+                progLabel.textContent = info.totalMB
+                    ? `Downloading: ${info.receivedMB} MB / ${info.totalMB} MB (${info.percent || 0}%)`
+                    : `Downloading: ${info.receivedMB || '0.0'} MB...`;
+            }
+        });
+    }
+
+    setTimeout(() => { loadSystemNotices(false); }, 3500);
 
     window.fetchQrPair = async function() {
         try {
@@ -1357,10 +1789,41 @@ document.addEventListener('DOMContentLoaded', () => {
                 }
                 if (qrLoading) qrLoading.style.display = 'none';
                 if (document.getElementById('remote-host-val')) document.getElementById('remote-host-val').innerText = data.host_id || data.ip;
-                if (document.getElementById('remote-token-val')) document.getElementById('remote-token-val').innerText = data.token;
+                const tokenEl = document.getElementById('remote-token-val');
+                if (tokenEl) {
+                    tokenEl.dataset.token = data.token || '';
+                    const revealed = tokenEl.dataset.revealed === 'true';
+                    tokenEl.innerText = revealed ? (data.token || '') : '••••••••••••';
+                }
             }
         } catch(e) {
             
+        }
+    };
+
+    window.togglePairTokenVisibility = function() {
+        const tokenEl = document.getElementById('remote-token-val');
+        const btn = document.getElementById('toggle-pair-token-btn');
+        if (!tokenEl) return;
+        const nextRevealed = tokenEl.dataset.revealed !== 'true';
+        tokenEl.dataset.revealed = String(nextRevealed);
+        const rawTok = tokenEl.dataset.token || '';
+        tokenEl.innerText = nextRevealed ? (rawTok || '...') : '••••••••••••';
+        if (btn) btn.innerHTML = nextRevealed ? '<i class="fa-solid fa-eye-slash"></i>' : '<i class="fa-solid fa-eye"></i>';
+    };
+
+    window.copyPairToken = async function() {
+        const tokenEl = document.getElementById('remote-token-val');
+        const rawTok = tokenEl ? (tokenEl.dataset.token || '') : '';
+        if (!rawTok) {
+            showToast('Pair token not loaded yet.', 'info');
+            return;
+        }
+        try {
+            await navigator.clipboard.writeText(rawTok);
+            showToast('Pair token copied to clipboard.', 'success');
+        } catch (err) {
+            showToast('Could not copy pair token.', 'error');
         }
     };
 
@@ -1370,7 +1833,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const data = await res.json();
             if (data.status === 'success') {
                 await fetchQrPair();
-                alert('New Pair Token generated: ' + data.pair_token);
+                showToast('New Pair Token generated. Re-pair mobile devices if needed.', 'success');
             }
         } catch(e) {
             
@@ -1404,22 +1867,31 @@ document.addEventListener('DOMContentLoaded', () => {
             if (document.getElementById('wake-word-toggle')) {
                 document.getElementById('wake-word-toggle').checked = data.wake_word_enabled !== undefined ? data.wake_word_enabled : true;
             }
-            let savedVoice = data.tts_voice || 'piper-model/en_US-lessac-medium.onnx';
-            if (savedVoice.includes('Neural') || !savedVoice.includes('piper-model')) {
-                savedVoice = 'piper-model/en_US-lessac-medium.onnx';
+            if (document.getElementById('fast-offline-stt-toggle')) {
+                document.getElementById('fast-offline-stt-toggle').checked = Boolean(data.use_fast_offline_stt);
             }
-            document.getElementById('tts-voice').value = savedVoice;
+            const voiceEl = document.getElementById('tts-voice');
+            if (voiceEl) {
+                let savedVoice = data.tts_voice || 'en-US-AriaNeural';
+                const hasOpt = Array.from(voiceEl.options).some(o => o.value === savedVoice);
+                voiceEl.value = hasOpt ? savedVoice : (voiceEl.options[0] ? voiceEl.options[0].value : 'en-US-AriaNeural');
+            }
             
             if (document.getElementById('ai-tone')) {
-                document.getElementById('ai-tone').value = data.ai_tone || 'Sassy Gen-Z';
+                document.getElementById('ai-tone').value = data.ai_tone || 'Professional';
             }
             if (document.getElementById('sudo-pass-input')) {
                 document.getElementById('sudo-pass-input').value = data.sudo_password || '';
             }
             let speed = data.tts_speed || '+20%';
-            speed = parseInt(speed.replace('%', '').replace('+', ''));
-            document.getElementById('tts-speed').value = speed;
-            document.getElementById('speed-val-display').innerText = (speed >= 0 ? '+' : '') + speed + '%';
+            speed = parseInt(String(speed).replace('%', '').replace('+', ''), 10) || 20;
+            if (document.getElementById('tts-speed')) {
+                document.getElementById('tts-speed').value = speed;
+            }
+            const speedDisp = document.getElementById('speed-val-display');
+            if (speedDisp) {
+                speedDisp.innerText = (speed >= 0 ? '+' : '') + speed + '%';
+            }
         } catch(e) {
             
         }
@@ -1427,8 +1899,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
     window.saveSettings = async function(additionalData = {}) {
         const speedVal = document.getElementById('tts-speed').value;
-        let toneVal = 'Sassy Gen-Z';
-        if (document.getElementById('ai-tone')) {
+        let toneVal = 'Professional';
+        if (document.getElementById('ai-tone') && document.getElementById('ai-tone').value) {
             toneVal = document.getElementById('ai-tone').value;
         }
         let sudoPassVal = '';
@@ -1439,6 +1911,7 @@ document.addEventListener('DOMContentLoaded', () => {
         let data = {
             tts_enabled: document.getElementById('tts-toggle').checked,
             wake_word_enabled: document.getElementById('wake-word-toggle') ? document.getElementById('wake-word-toggle').checked : true,
+            use_fast_offline_stt: document.getElementById('fast-offline-stt-toggle') ? document.getElementById('fast-offline-stt-toggle').checked : false,
             tts_voice: document.getElementById('tts-voice').value,
             tts_speed: (speedVal >= 0 ? '+' : '') + speedVal + '%',
             ai_tone: toneVal,
@@ -1452,10 +1925,13 @@ document.addEventListener('DOMContentLoaded', () => {
                 body: JSON.stringify(data)
             });
 
-            // Sync settings to Firebase Realtime Database for current user
+            // Sync non-sensitive settings to Firebase Realtime Database for current user
             if (window.currentUser && typeof firebase !== 'undefined') {
                 try {
-                    firebase.database().ref('users/' + window.currentUser.uid + '/personal_data/settings').update(data);
+                    const cloudSafeSettings = { ...data };
+                    delete cloudSafeSettings.sudo_password;
+                    delete cloudSafeSettings.password;
+                    firebase.database().ref('users/' + window.currentUser.uid + '/personal_data/settings').update(cloudSafeSettings);
                 } catch(e) {}
             }
         } catch(e) {
@@ -1463,16 +1939,26 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     };
 
-    // Start background fetching
-    setInterval(fetchSystemStats, 3000); // Update stats every 3s
-    fetchSystemStats(); // Initial fetch
+    // Start background fetching (reduced frequency; skipped automatically while hidden)
+    setInterval(fetchSystemStats, 5000);
+    fetchSystemStats();
+
+    window._dispatchDesktopChatText = function(promptTxt) {
+        if (inputField) inputField.value = promptTxt;
+        sendText(false);
+    };
 
     let isCheckingWake = false;
     let wakeCheckTimeout = null;
 
     async function checkWakeWord() {
+        // When Socket.IO is connected, wake_word_detected and open_chat_with_prompt push instantaneously with zero HTTP polling
+        if (window.socket && window.socket.connected) {
+            scheduleWakeCheck(5000);
+            return;
+        }
         if (isCheckingWake || isProcessingText) {
-            scheduleWakeCheck(document.hidden ? 400 : 150);
+            scheduleWakeCheck(document.hidden ? 2500 : 1500);
             return;
         }
         isCheckingWake = true;
@@ -1486,7 +1972,6 @@ document.addEventListener('DOMContentLoaded', () => {
             clearTimeout(abortTimeout);
             const data = await res.json();
 
-            // 1. Handle command to open main workspace chatbox for heavy reasoning tasks
             if (data.open_chat_prompt) {
                 await fetch('http://127.0.0.1:8932/api/wake_word', {
                     method: 'POST',
@@ -1499,15 +1984,12 @@ document.addEventListener('DOMContentLoaded', () => {
                 inputField.value = data.open_chat_prompt;
                 sendText(false);
                 isCheckingWake = false;
-                scheduleWakeCheck(150);
+                scheduleWakeCheck(1500);
                 return;
             }
 
-            // 2. Handle wake word trigger
             if (data.triggered) {
                 await fetch('http://127.0.0.1:8932/api/wake_word', {method: 'POST'});
-                
-                // Show the glowing orb on the desktop instantly
                 if (window.electronAPI && window.electronAPI.showWakePopup) {
                     window.electronAPI.showWakePopup();
                 }
@@ -1515,7 +1997,7 @@ document.addEventListener('DOMContentLoaded', () => {
         } catch(e) {
         } finally {
             isCheckingWake = false;
-            scheduleWakeCheck(document.hidden ? 400 : 150);
+            scheduleWakeCheck(5000);
         }
     }
 
@@ -1523,14 +2005,15 @@ document.addEventListener('DOMContentLoaded', () => {
         if (wakeCheckTimeout) clearTimeout(wakeCheckTimeout);
         wakeCheckTimeout = setTimeout(checkWakeWord, delayMs);
     }
-    scheduleWakeCheck(150);
+    scheduleWakeCheck(2000);
 
-    // Refresh instantly when window is unhidden or restored
     document.addEventListener('visibilitychange', () => {
         if (!document.hidden) {
             fetchSystemStats();
             updateDesktopBillingStatus();
-            scheduleWakeCheck(50);
+            if (!window.socket || !window.socket.connected) {
+                scheduleWakeCheck(100);
+            }
         }
     });
 
@@ -1555,7 +2038,7 @@ document.addEventListener('DOMContentLoaded', () => {
     micBtn.addEventListener('click', startVoice);
 
     // --- SETUP WIZARD LOGIC ---
-    let selectedTone = 'Sassy Gen-Z';
+    let selectedTone = 'Professional';
 
     window.nextWizardStep = function(stepNum) {
         document.querySelectorAll('.wizard-step').forEach(el => el.classList.remove('active'));
@@ -1762,7 +2245,6 @@ document.addEventListener('DOMContentLoaded', () => {
       }
     };
 
-    // Firebase Personal Data Sync Engine (stores user profile, preferences, and personal JSON)
     async function syncUserDataWithFirebase(user) {
       if (!user || typeof firebase === 'undefined') return;
       try {
@@ -1771,7 +2253,6 @@ document.addEventListener('DOMContentLoaded', () => {
         let personalData = snapshot.val();
 
         if (!personalData) {
-          // Initialize default personal JSON for new user
           personalData = {
             email: user.email,
             uid: user.uid,
@@ -1781,7 +2262,7 @@ document.addEventListener('DOMContentLoaded', () => {
               tts_enabled: true,
               tts_voice: "en-US-AriaNeural",
               tts_speed: "+20%",
-              ai_tone: "Sassy Gen-Z"
+              ai_tone: "Professional"
             },
             memory: {
               recent_commands: [],
@@ -1790,37 +2271,58 @@ document.addEventListener('DOMContentLoaded', () => {
           };
           await dbRef.set(personalData);
         } else {
-          // Update last login timestamp
           await dbRef.update({ last_login: Date.now() });
         }
 
-        // Save personal JSON file locally & send to Python backend
+        let idToken = null;
+        try {
+          idToken = await user.getIdToken();
+        } catch (e) {}
+        personalData.idToken = idToken;
+
         localStorage.setItem('tilux_personal_data', JSON.stringify(personalData));
-        await fetch('http://127.0.0.1:8932/api/sync_user_personal', {
+        const res = await fetch('http://127.0.0.1:8932/api/sync_user_personal', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(personalData)
-        }).catch(e => {});
+        }).catch(e => null);
 
-        // Restore settings into UI if available
-        if (personalData.settings) {
+        if (res) {
+          const syncData = await res.json().catch(e => null);
+          if (syncData) {
+            if (syncData.billing) {
+              updateWalletModalUI(syncData.billing);
+            }
+            if (syncData.settings) {
+              const s = syncData.settings;
+              if (document.getElementById('tts-toggle')) document.getElementById('tts-toggle').checked = !!s.tts_enabled;
+              if (document.getElementById('tts-voice') && s.tts_voice) document.getElementById('tts-voice').value = s.tts_voice;
+              if (document.getElementById('ai-tone') && s.ai_tone) document.getElementById('ai-tone').value = s.ai_tone;
+              if (document.getElementById('tts-speed') && s.tts_speed) {
+                const speedInt = parseInt(String(s.tts_speed).replace('%', '').replace('+', ''));
+                document.getElementById('tts-speed').value = speedInt;
+                if (document.getElementById('speed-val-display')) {
+                  document.getElementById('speed-val-display').innerText = (speedInt >= 0 ? '+' : '') + speedInt + '%';
+                }
+              }
+            }
+          }
+        } else if (personalData.settings) {
           if (document.getElementById('tts-toggle')) document.getElementById('tts-toggle').checked = personalData.settings.tts_enabled;
           if (document.getElementById('tts-voice')) document.getElementById('tts-voice').value = personalData.settings.tts_voice || 'en-US-AriaNeural';
-          if (document.getElementById('ai-tone')) document.getElementById('ai-tone').value = personalData.settings.ai_tone || 'Sassy Gen-Z';
+          if (document.getElementById('ai-tone')) document.getElementById('ai-tone').value = personalData.settings.ai_tone || 'Professional';
         }
       } catch (err) {
         
       }
     }
 
-    // Complete User Sign Out & Data Erasure
     window.signOutUser = async function() {
       try {
         if (typeof showToast === 'function') {
           showToast("Signing out and purging local session data...", "info");
         }
 
-        // 1. Sync logout timestamp to Firebase if online
         if (window.currentUser && typeof firebase !== 'undefined') {
           try {
             const dbRef = firebase.database().ref('users/' + window.currentUser.uid + '/personal_data');
@@ -1828,26 +2330,36 @@ document.addEventListener('DOMContentLoaded', () => {
           } catch(e) {}
         }
 
-        // 2. Erase all local credentials, localStorage & cached state
         localStorage.clear();
 
-        // 3. Request Python backend to erase local user session & memory file
-        await fetch('http://127.0.0.1:8932/api/clear_user_session', { method: 'POST' }).catch(e => {});
+        const res = await fetch('http://127.0.0.1:8932/api/clear_user_session', { method: 'POST' }).catch(e => null);
+        if (res) {
+          const cData = await res.json().catch(e => null);
+          if (cData && cData.billing) {
+            updateWalletModalUI(cData.billing);
+          }
+          if (cData && cData.settings) {
+            if (document.getElementById('ai-tone')) document.getElementById('ai-tone').value = cData.settings.ai_tone || 'Professional';
+            if (document.getElementById('tts-toggle')) document.getElementById('tts-toggle').checked = !!cData.settings.tts_enabled;
+          }
+        }
 
-        // 4. Secure Auth Sign Out
         if (typeof firebase !== 'undefined') {
           await firebase.auth().signOut();
         }
 
         window.currentUser = null;
         updateAccountProfileUI(null);
+        if (inputField) {
+          inputField.disabled = true;
+          inputField.placeholder = "Authentication required: Please sign in...";
+        }
         showAuthOverlay();
 
         if (typeof showToast === 'function') {
           showToast("Signed out successfully. All local credentials & user data erased.", "success");
         }
       } catch (err) {
-        
         if (typeof showToast === 'function') {
           showToast("Error signing out: " + err.message, "error");
         }
@@ -1855,24 +2367,112 @@ document.addEventListener('DOMContentLoaded', () => {
     };
 
     window.checkDesktopAuthSession = function() {
-      if (typeof firebase === 'undefined') return;
-      
+      const isOnline = navigator.onLine;
+      const hasFirebase = typeof firebase !== 'undefined';
+      const banner = document.getElementById('desktop-offline-banner');
+
+      if (!isOnline || !hasFirebase) {
+        showAuthOverlay();
+        if (banner) banner.style.display = 'flex';
+        if (inputField) {
+          inputField.disabled = true;
+          inputField.placeholder = "Authentication required: Connect to internet to sign in...";
+        }
+        return;
+      }
+
+      if (banner) banner.style.display = 'none';
+
       firebase.auth().onAuthStateChanged(async (user) => {
         window.currentUser = user;
         if (user) {
-          
           localStorage.setItem('tilux_pc_user_email', user.email);
           hideAuthOverlay();
+          if (inputField) {
+            inputField.disabled = false;
+            inputField.placeholder = "Ask Anything...";
+          }
           updateAccountProfileUI(user);
           await syncUserDataWithFirebase(user);
+          fetchBillingData();
         } else {
-          
           localStorage.clear();
           updateAccountProfileUI(null);
+          if (inputField) {
+            inputField.disabled = true;
+            inputField.placeholder = "Authentication required: Sign in to continue...";
+          }
           showAuthOverlay();
         }
       });
+
+      // Automatically refresh rotated Firebase ID tokens in the local backend
+      let lastSyncedIdToken = null;
+      firebase.auth().onIdTokenChanged(async (user) => {
+        if (!user) {
+          lastSyncedIdToken = null;
+          return;
+        }
+        try {
+          const freshToken = await user.getIdToken();
+          if (freshToken && freshToken !== lastSyncedIdToken) {
+            lastSyncedIdToken = freshToken;
+            let cachedPersonal = {};
+            try {
+              cachedPersonal = JSON.parse(localStorage.getItem('tilux_personal_data') || '{}') || {};
+            } catch (_) {}
+            cachedPersonal.uid = user.uid;
+            cachedPersonal.email = user.email;
+            cachedPersonal.idToken = freshToken;
+            localStorage.setItem('tilux_personal_data', JSON.stringify(cachedPersonal));
+            fetch('http://127.0.0.1:8932/api/sync_user_personal', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(cachedPersonal)
+            }).catch(() => {});
+          }
+        } catch (_) {}
+      });
     };
+
+    window.addEventListener('online', () => {
+      const banner = document.getElementById('desktop-offline-banner');
+      if (banner) banner.style.display = 'none';
+      if (typeof firebase === 'undefined') {
+        const scripts = [
+          "https://www.gstatic.com/firebasejs/10.12.0/firebase-app-compat.js",
+          "https://www.gstatic.com/firebasejs/10.12.0/firebase-auth-compat.js",
+          "https://www.gstatic.com/firebasejs/10.12.0/firebase-database-compat.js"
+        ];
+        let loaded = 0;
+        scripts.forEach(src => {
+          const s = document.createElement('script');
+          s.src = src;
+          s.onload = () => {
+            loaded++;
+            if (loaded === scripts.length) {
+              if (typeof initFirebase === 'function') initFirebase();
+              checkDesktopAuthSession();
+            }
+          };
+          document.head.appendChild(s);
+        });
+      } else {
+        checkDesktopAuthSession();
+      }
+    });
+
+    window.addEventListener('offline', () => {
+      const banner = document.getElementById('desktop-offline-banner');
+      if (banner) banner.style.display = 'flex';
+      if (!window.currentUser) {
+        showAuthOverlay();
+        if (inputField) {
+          inputField.disabled = true;
+          inputField.placeholder = "Authentication required: No internet connection...";
+        }
+      }
+    });
 
     // --- OTP TIMER & BOX CONTROLS ---
     function startOtpTimer(durationSeconds = 45) {
@@ -2079,12 +2679,6 @@ document.addEventListener('DOMContentLoaded', () => {
           // Pre-verify credentials with Firebase so incorrect passwords fail immediately before sending OTP
           await firebase.auth().signInWithEmailAndPassword(email, pass);
           await firebase.auth().signOut(); // Temporarily sign out until OTP confirmation
-        } else {
-          // In Sign Up, check if the email is already registered
-          const methods = await firebase.auth().fetchSignInMethodsForEmail(email);
-          if (methods && methods.length > 0) {
-            throw { code: 'auth/email-already-in-use' };
-          }
         }
 
         const fname = document.getElementById('pc-auth-fname') ? document.getElementById('pc-auth-fname').value.trim() : "";
@@ -2207,10 +2801,10 @@ document.addEventListener('DOMContentLoaded', () => {
             
             item.innerHTML = `
                 <div class="history-info">
-                    <span class="history-title"><i class="fa-solid fa-message" style="margin-right: 6px; font-size: 11px; color: var(--accent);"></i> ${s.title}</span>
-                    <span class="history-date">${s.timestamp}</span>
+                    <span class="history-title"><i class="fa-solid fa-message" style="margin-right: 6px; font-size: 11px; color: var(--accent);"></i> ${escapeHtml(s.title || 'New Chat')}</span>
+                    <span class="history-date">${escapeHtml(s.timestamp || '')}</span>
                 </div>
-                <button type="button" class="history-del-btn" title="Delete conversation" onclick="deleteHistorySession('${s.id}', event)">
+                <button type="button" class="history-del-btn" title="Delete conversation" onclick="deleteHistorySession('${escapeHtml(s.id)}', event)">
                     <i class="fa-solid fa-trash"></i>
                 </button>
             `;
@@ -2230,6 +2824,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     initialView.style.display = 'none';
                 }
                 if (chatHistory) {
+                    revokeBlobList(_activeChatBlobUrls);
                     chatHistory.classList.remove('hidden');
                     chatHistory.innerHTML = '';
                 }
@@ -2239,17 +2834,16 @@ document.addEventListener('DOMContentLoaded', () => {
                         document.body.appendChild(orbContainer);
                     }
                 }
-                session.messages.forEach(msg => {
+                session.messages.forEach((msg, idx) => {
                     if (msg.sender === 'User') {
-                        let finalHtml = msg.text || '';
                         let attHtml = null;
                         if (msg.attachments && msg.attachments.length > 0) {
-                            let imgHtml = msg.attachments.map(url => `<img src="http://127.0.0.1:8932${url}" class="chat-attachment-img">`).join('');
+                            let imgHtml = msg.attachments.map(url => `<img src="http://127.0.0.1:8932${encodeURI(url)}" class="chat-attachment-img">`).join('');
                             attHtml = `<div class="chat-attachment-container">${imgHtml}</div>`;
                         }
-                        addMessage('User', finalHtml, attHtml);
+                        addMessage('User', msg.text || '', attHtml, null, msg.text || '', idx);
                     } else {
-                        addMessage('AI', formatMarkdownAndProxyImages(msg.text), null, msg.worked_for);
+                        addMessage('AI', formatMarkdownAndProxyImages(msg.text), null, msg.worked_for, null, idx);
                         // Wrap generated images in the just-added message
                         const lastMsg = chatHistory.lastElementChild;
                         if (lastMsg) wrapGeneratedImages(lastMsg.querySelector('.msg-content'));
@@ -2270,6 +2864,7 @@ document.addEventListener('DOMContentLoaded', () => {
             await fetch('http://127.0.0.1:8932/api/history/new', { method: 'POST' });
         } catch(e) {}
         if (chatHistory) {
+            revokeBlobList(_activeChatBlobUrls);
             chatHistory.innerHTML = '';
             chatHistory.classList.add('hidden');
         }
@@ -2364,7 +2959,8 @@ document.addEventListener('keydown', function(e) {
 
 // --- CROSS-PLATFORM RESTART SERVER & MAIN APP ---
 window.restartServerAndApp = async function() {
-    if (!confirm("Restart both the Tilux server and the desktop application?")) return;
+    const confirmed = await window.showTiluxConfirm("Restart both the Tilux server and the desktop application?", "Restart Tilux");
+    if (!confirmed) return;
 
     showToast("Initiating complete server & app restart...", "info");
 

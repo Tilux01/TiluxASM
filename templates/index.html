@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Tilux</title>
     <link rel="icon" type="image/png" href="/static/icon.png">
-    <link rel="stylesheet" href="./style.css">
+    <link rel="stylesheet" href="/static/style.css">
     <!-- Google Fonts: Inter -->
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
     <!-- FontAwesome for icons -->
@@ -109,11 +109,11 @@
                 <h2>Choose Her Personality</h2>
                 <p>How do you want Tilux to talk to you?</p>
                 <div class="tone-grid">
-                    <div class="tone-card selected" onclick="selectToneCard(this, 'Sassy Gen-Z')">
-                        <i class="fa-solid fa-face-rolling-eyes"></i><h4>Sassy Gen-Z</h4><p>Playfully insulting and sarcastic.</p>
-                    </div>
-                    <div class="tone-card" onclick="selectToneCard(this, 'Professional')">
+                    <div class="tone-card selected" onclick="selectToneCard(this, 'Professional')">
                         <i class="fa-solid fa-user-tie"></i><h4>Professional</h4><p>Extremely polite and corporate.</p>
+                    </div>
+                    <div class="tone-card" onclick="selectToneCard(this, 'Sassy Gen-Z')">
+                        <i class="fa-solid fa-face-rolling-eyes"></i><h4>Sassy Gen-Z</h4><p>Playfully insulting and sarcastic.</p>
                     </div>
                     <div class="tone-card" onclick="selectToneCard(this, 'Joking')">
                         <i class="fa-solid fa-face-grin-tears"></i><h4>Joking</h4><p>Makes puns and keeps it lighthearted.</p>
@@ -356,6 +356,7 @@
                     <div class="setting-row" style="margin-bottom: 20px;">
                         <div style="font-size: 14px; color: #fff; margin-bottom: 10px;">AI Voice Profile (Offline)</div>
                         <select id="tts-voice" onchange="saveSettings()" style="width: 100%; padding: 12px; background: #09090b; border: 1px solid rgba(255,255,255,0.1); border-radius: 8px; color: #fff; font-family: inherit; font-size: 14px;">
+                            <option value="en-US-AriaNeural">US English (Aria Neural - Default)</option>
                             <option value="piper-model/en_US-lessac-medium.onnx">US English (Lessac - Professional Woman)</option>
                             <option value="piper-model/en_US-ryan-medium.onnx">US English (Ryan - Professional Man)</option>
                             <option value="piper-model/en_US-amy-medium.onnx">US English (Amy - Gen-Z Girl)</option>
@@ -366,8 +367,8 @@
                     <div class="setting-row" style="margin-bottom: 20px;">
                         <div style="font-size: 14px; color: #fff; margin-bottom: 10px;">AI Tone / Personality</div>
                         <select id="ai-tone" onchange="saveSettings()" style="width: 100%; padding: 12px; background: #09090b; border: 1px solid rgba(255,255,255,0.1); border-radius: 8px; color: #fff; font-family: inherit; font-size: 14px;">
+                            <option value="Professional" selected>Professional</option>
                             <option value="Sassy Gen-Z">Sassy Gen-Z</option>
-                            <option value="Professional">Professional</option>
                             <option value="Joking">Joking</option>
                             <option value="Abusive">Abusive</option>
                             <option value="Emotional">Emotional</option>
@@ -409,6 +410,6 @@
     <div id="toast-container" class="toast-container"></div>
 
     <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
-    <script src="./script.js"></script>
+    <script src="/static/script.js"></script>
 </body>
 </html>

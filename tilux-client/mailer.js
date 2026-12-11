@@ -1,12 +1,13 @@
 const nodemailer = require('nodemailer');
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
-const https = require('https');
 
-const DEFAULT_EMAIL_USER = 'tilux001@gmail.com';
-const DEFAULT_EMAIL_PASS = 'worntpimvltcaeyj';
+const pendingOtps = new Map();
+const OTP_TTL_MS = 10 * 60 * 1000;
+const OTP_MAX_ATTEMPTS = 5;
+const OTP_RESEND_COOLDOWN_MS = 30 * 1000;
 
-// Helper to load .env manually if dotenv is not loaded
 function loadEnvCredentials() {
     let electronUserData = '';
     try {
@@ -35,7 +36,7 @@ function loadEnvCredentials() {
                         let val = (match[2] || '').trim();
                         if (val.startsWith('"') && val.endsWith('"')) val = val.slice(1, -1);
                         if (val.startsWith("'") && val.endsWith("'")) val = val.slice(1, -1);
-                        if (!process.env[key]) {
+                        if (process.env[key] === undefined) {
                             process.env[key] = val;
                         }
                     }
@@ -47,51 +48,31 @@ function loadEnvCredentials() {
 loadEnvCredentials();
 
 function sanitizeEmailKey(email) {
-    return (email || '').toLowerCase().replace(/[^a-z0-9]/g, '_');
+    return (email || '').toLowerCase().trim().replace(/[^a-z0-9]/g, '_');
 }
 
-function saveOtpToFirebase(email, otp, purpose) {
-    return new Promise((resolve) => {
-        try {
-            const emailKey = sanitizeEmailKey(email);
-            const now = Math.floor(Date.now() / 1000);
-            const data = JSON.stringify({
-                code: String(otp),
-                email: email,
-                purpose: purpose || 'verification',
-                created_at: now,
-                expires_at: now + 600 // 10 minutes
-            });
+function hashOtp(otp, salt) {
+    return crypto.createHash('sha256').update(`${salt}:${String(otp).trim()}`).digest('hex');
+}
 
-            const url = `https://tiluxasm-default-rtdb.firebaseio.com/hosts/otp_${emailKey}/settings.json`;
-            const req = https.request(url, {
-                method: 'PUT',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'Content-Length': Buffer.byteLength(data)
-                },
-                timeout: 5000
-            }, (res) => {
-                resolve(res.statusCode >= 200 && res.statusCode < 300);
-            });
-
-            req.on('error', (err) => {
-                console.warn('[Mailer] Firebase OTP save network notice:', err.message);
-                resolve(false);
-            });
-            req.write(data);
-            req.end();
-        } catch (err) {
-            console.warn('[Mailer] Firebase OTP save exception:', err.message);
-            resolve(false);
-        }
+function storeOtpLocally(email, otp, purpose) {
+    const key = (email || '').toLowerCase().trim();
+    const now = Date.now();
+    const salt = crypto.randomBytes(16).toString('hex');
+    pendingOtps.set(key, {
+        hash: hashOtp(otp, salt),
+        salt,
+        purpose: purpose || 'verification',
+        createdAt: now,
+        expiresAt: now + OTP_TTL_MS,
+        attempts: 0
     });
 }
 
 async function getTransporter() {
     loadEnvCredentials();
-    const user = (process.env.EMAIL_USER || process.env.SMTP_USER || DEFAULT_EMAIL_USER).trim();
-    const rawPass = process.env.EMAIL_PASS || process.env.SMTP_PASS || DEFAULT_EMAIL_PASS;
+    const user = (process.env.EMAIL_USER || process.env.SMTP_USER || '').trim();
+    const rawPass = process.env.EMAIL_PASS || process.env.SMTP_PASS || '';
     const pass = rawPass.replace(/\s+/g, '').trim();
     const host = process.env.SMTP_HOST;
     const port = process.env.SMTP_PORT ? parseInt(process.env.SMTP_PORT, 10) : 587;
@@ -111,58 +92,67 @@ async function getTransporter() {
         });
     }
 
-    // Fallback: Create ethereal test account for local testing without pre-configured SMTP
-    try {
-        const testAccount = await nodemailer.createTestAccount();
-        console.log(`[Mailer] No live SMTP credentials found. Created local Ethereal test account: ${testAccount.user}`);
-        return nodemailer.createTransport({
-            host: 'smtp.ethereal.email',
-            port: 587,
-            secure: false,
-            auth: {
-                user: testAccount.user,
-                pass: testAccount.pass
-            }
-        });
-    } catch (_) {
-        return null;
+    if (process.env.TILUX_ALLOW_TEST_MAILER === '1') {
+        try {
+            const testAccount = await nodemailer.createTestAccount();
+            return nodemailer.createTransport({
+                host: 'smtp.ethereal.email',
+                port: 587,
+                secure: false,
+                auth: {
+                    user: testAccount.user,
+                    pass: testAccount.pass
+                }
+            });
+        } catch (_) {}
     }
+    return null;
 }
 
 async function sendOtpEmail({ to, purpose = 'signup' }) {
-    if (!to || !to.includes('@')) {
+    const cleanEmail = (to || '').toLowerCase().trim();
+    if (!cleanEmail || !cleanEmail.includes('@')) {
         throw new Error('Valid recipient email address is required.');
     }
 
-    // 1. Try Proxy Server First (remote serverless Nodemailer delivery)
+    const existing = pendingOtps.get(cleanEmail);
+    if (existing && (Date.now() - existing.createdAt) < OTP_RESEND_COOLDOWN_MS) {
+        const waitSec = Math.ceil((OTP_RESEND_COOLDOWN_MS - (Date.now() - existing.createdAt)) / 1000);
+        return { success: false, error: `Please wait ${waitSec}s before requesting a new code.` };
+    }
+
+    // 1. Try Proxy Server First
     const proxyUrl = (process.env.TILUX_PROXY_URL || 'https://tilux-proxy.vercel.app').replace(/\/$/, '');
     try {
         const resp = await fetch(`${proxyUrl}/api/v1/auth/send_otp`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ email: to, purpose: purpose })
+            body: JSON.stringify({ email: cleanEmail, purpose: purpose })
         });
-        const data = await resp.json();
-        if (resp.ok && data.success) {
-            console.log(`[Tilux Mailer] Dispatched OTP to ${to} via tilux-proxy successfully.`);
-            return {
-                success: true,
-                email: to,
-                otp: data.otp || '******',
-                via: 'proxy'
-            };
+        if (resp.ok) {
+            const data = await resp.json();
+            if (data && data.success) {
+                return {
+                    success: true,
+                    email: cleanEmail,
+                    via: 'proxy'
+                };
+            }
         }
-        console.warn('[Tilux Mailer] Proxy notice, falling back to local SMTP:', data.error);
-    } catch (proxyErr) {
-        console.warn('[Tilux Mailer] Proxy unreachable, falling back to local SMTP:', proxyErr.message);
+    } catch (_) {}
+
+    // 2. Local Fallback: Generate CSPRNG 6-digit OTP and store hashed in-memory only
+    const transporter = await getTransporter();
+    if (!transporter) {
+        return {
+            success: false,
+            error: 'Verification email service is unavailable. Please configure SMTP or try again later.'
+        };
     }
 
-    // 2. Local Fallback: Generate 6-digit numeric OTP and save to Firebase
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
-    await saveOtpToFirebase(to, otp, purpose);
-    console.log(`[Tilux OTP] Generated code locally for ${to} (${purpose}): [${otp}]`);
+    const otp = crypto.randomInt(100000, 1000000).toString();
+    storeOtpLocally(cleanEmail, otp, purpose);
 
-    // 2. Prepare HTML Email template matching Desktop Auth Modal
     const actionLabel = purpose === 'login' ? 'Sign In' : (purpose === 'reset' ? 'Password Reset' : 'Account Registration');
     const digits = otp.split('');
     const digitCells = digits.map(d => `<td align="center" width="46" height="52" style="background: #141122; border: 1px solid rgba(168, 85, 247, 0.45); border-radius: 12px; font-size: 28px; font-weight: 800; color: #ffffff; font-family: 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace; box-shadow: 0 4px 14px rgba(124, 58, 237, 0.20);">${d}</td>`).join('');
@@ -180,7 +170,6 @@ async function sendOtpEmail({ to, purpose = 'signup' }) {
         <tr>
           <td align="center">
             <table width="100%" border="0" cellspacing="0" cellpadding="0" style="max-width: 520px; background-color: #0c0a12; border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 28px; overflow: hidden; box-shadow: 0 30px 80px rgba(0, 0, 0, 0.9), 0 0 50px rgba(124, 58, 237, 0.18);">
-              <!-- Hero Banner Matching Desktop Auth Modal -->
               <tr>
                 <td style="background: linear-gradient(145deg, #a855f7 0%, #7c3aed 40%, #3b0764 75%, #0f0728 100%); padding: 36px 30px; border-radius: 24px; margin: 8px;">
                   <table border="0" cellspacing="0" cellpadding="0" style="margin-bottom: 22px;">
@@ -197,7 +186,6 @@ async function sendOtpEmail({ to, purpose = 'signup' }) {
                   <p style="margin: 0 0 24px 0; font-size: 13px; color: rgba(255, 255, 255, 0.80); line-height: 1.5; max-width: 380px;">
                     Complete these easy steps to register your desktop AI account.
                   </p>
-                  <!-- Auth Step Pills -->
                   <table width="100%" border="0" cellspacing="0" cellpadding="0">
                     <tr>
                       <td style="padding-bottom: 8px;">
@@ -227,7 +215,6 @@ async function sendOtpEmail({ to, purpose = 'signup' }) {
                 </td>
               </tr>
 
-              <!-- Form Body Area -->
               <tr>
                 <td style="padding: 34px 30px;">
                   <h2 style="margin: 0 0 6px 0; font-size: 20px; font-weight: 700; color: #ffffff; letter-spacing: -0.3px;">Verification Code</h2>
@@ -235,19 +222,17 @@ async function sendOtpEmail({ to, purpose = 'signup' }) {
                     Enter this 6-digit one-time code to complete your security verification for <strong style="color: #ffffff;">${actionLabel}</strong>:
                   </p>
 
-                  <!-- 6 Capsules Table -->
                   <table align="center" border="0" cellspacing="6" cellpadding="0" style="margin: 20px auto;">
                     <tr>
                       ${digitCells}
                     </tr>
                   </table>
 
-                  <!-- Pill Badge Timer -->
                   <table align="center" border="0" cellspacing="0" cellpadding="0" style="margin: 18px auto 24px auto;">
                     <tr>
                       <td align="center">
                         <div style="display: inline-block; background: rgba(168, 85, 247, 0.12); border: 1px solid rgba(168, 85, 247, 0.35); border-radius: 999px; padding: 6px 14px; font-size: 12px; font-weight: 600; color: #c084fc;">
-                          ⏱ Code expires in 10 minutes
+                          Code expires in 10 minutes
                         </div>
                       </td>
                     </tr>
@@ -273,106 +258,98 @@ async function sendOtpEmail({ to, purpose = 'signup' }) {
     </html>
     `;
 
-    // 3. Send email via Nodemailer
     let previewUrl = null;
     let isTestAccount = false;
     try {
-        const transporter = await getTransporter();
-        if (transporter) {
-            const iconPath = path.join(__dirname, 'src', 'icon.png');
-            const hasIcon = fs.existsSync(iconPath);
-            const senderUser = process.env.EMAIL_USER || process.env.SMTP_USER || 'noreply@tilux.ai';
-            const mailOptions = {
-                from: `"Tilux ASM Security" <${senderUser}>`,
-                to: to,
-                subject: `${otp} is your Tilux ASM verification code`,
-                text: `Your Tilux ASM ${actionLabel} verification code is: ${otp}. It expires in 10 minutes.`,
-                html: html,
-                attachments: hasIcon ? [
-                    {
-                        filename: 'icon.png',
-                        path: iconPath,
-                        cid: 'tilux_logo'
-                    }
-                ] : []
-            };
-            const info = await transporter.sendMail(mailOptions);
-            previewUrl = nodemailer.getTestMessageUrl(info);
-            if (previewUrl) {
-                isTestAccount = true;
-                console.log(`[Tilux Mailer] Test email sent. Preview: ${previewUrl}`);
-            }
+        const iconPath = path.join(__dirname, 'src', 'icon.png');
+        const hasIcon = fs.existsSync(iconPath);
+        const senderUser = process.env.EMAIL_USER || process.env.SMTP_USER || 'noreply@tilux.ai';
+        const mailOptions = {
+            from: `"Tilux ASM Security" <${senderUser}>`,
+            to: cleanEmail,
+            subject: `${otp} is your Tilux ASM verification code`,
+            text: `Your Tilux ASM ${actionLabel} verification code is: ${otp}. It expires in 10 minutes.`,
+            html: html,
+            attachments: hasIcon ? [
+                {
+                    filename: 'icon.png',
+                    path: iconPath,
+                    cid: 'tilux_logo'
+                }
+            ] : []
+        };
+        const info = await transporter.sendMail(mailOptions);
+        previewUrl = nodemailer.getTestMessageUrl(info);
+        if (previewUrl) {
+            isTestAccount = true;
         }
     } catch (mailErr) {
-        console.warn(`[Tilux Mailer] Nodemailer send notice: ${mailErr.message}. OTP [${otp}] saved to Firebase.`);
+        pendingOtps.delete(cleanEmail);
+        return { success: false, error: `Failed to send verification email: ${mailErr.message}` };
     }
 
-    return {
+    const res = {
         success: true,
-        otp: otp,
-        email: to,
-        previewUrl: previewUrl,
+        email: cleanEmail,
         isTestAccount: isTestAccount
     };
+    if (isTestAccount) {
+        res.otp = otp;
+        res.previewUrl = previewUrl;
+    }
+    return res;
 }
 
 async function verifyOtpLocally(email, enteredCode) {
+    const cleanEmail = (email || '').toLowerCase().trim();
+    const cleanCode = String(enteredCode || '').trim();
+    if (!cleanEmail || !cleanCode) {
+        return { valid: false, message: 'Email and verification code are required.' };
+    }
+
     const proxyUrl = (process.env.TILUX_PROXY_URL || 'https://tilux-proxy.vercel.app').replace(/\/$/, '');
     try {
         const resp = await fetch(`${proxyUrl}/api/v1/auth/verify_otp`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ email: email, code: enteredCode })
+            body: JSON.stringify({ email: cleanEmail, code: cleanCode })
         });
-        const data = await resp.json();
-        if (resp.ok && data.valid !== undefined) {
-            return data;
+        if (resp.ok) {
+            const data = await resp.json();
+            if (data && data.valid !== undefined) {
+                return data;
+            }
         }
     } catch (_) {}
 
-    return new Promise((resolve) => {
-        try {
-            const emailKey = sanitizeEmailKey(email);
-            const url = `https://tiluxasm-default-rtdb.firebaseio.com/hosts/otp_${emailKey}/settings.json`;
-            https.get(url, (res) => {
-                let data = '';
-                res.on('data', chunk => data += chunk);
-                res.on('end', () => {
-                    try {
-                        const record = JSON.parse(data);
-                        if (!record || !record.code) {
-                            return resolve({ valid: false, message: 'No OTP found or code expired. Please request a new one.' });
-                        }
-                        const now = Math.floor(Date.now() / 1000);
-                        if (record.expires_at && now > record.expires_at) {
-                            return resolve({ valid: false, message: 'OTP has expired. Please request a new code.' });
-                        }
-                        if (String(record.code).trim() === String(enteredCode).trim()) {
-                            // Clean up used OTP
-                            try {
-                                const delReq = https.request(url, { method: 'DELETE' });
-                                delReq.on('error', () => {});
-                                delReq.end();
-                            } catch (_) {}
-                            return resolve({ valid: true });
-                        }
-                        return resolve({ valid: false, message: 'Incorrect verification code. Please check and try again.' });
-                    } catch (_) {
-                        resolve({ valid: false, message: 'Failed to parse verification record.' });
-                    }
-                });
-            }).on('error', (err) => {
-                resolve({ valid: false, message: 'Network error checking OTP: ' + err.message });
-            });
-        } catch (err) {
-            resolve({ valid: false, message: err.message });
-        }
-    });
+    const record = pendingOtps.get(cleanEmail);
+    if (!record) {
+        return { valid: false, message: 'No verification code found or expired. Please request a new one.' };
+    }
+
+    if (Date.now() > record.expiresAt) {
+        pendingOtps.delete(cleanEmail);
+        return { valid: false, message: 'Verification code has expired. Please request a new code.' };
+    }
+
+    if (record.attempts >= OTP_MAX_ATTEMPTS) {
+        pendingOtps.delete(cleanEmail);
+        return { valid: false, message: 'Too many failed attempts. Please request a new verification code.' };
+    }
+
+    const expectedBuf = Buffer.from(record.hash, 'hex');
+    const actualBuf = Buffer.from(hashOtp(cleanCode, record.salt), 'hex');
+    if (expectedBuf.length === actualBuf.length && crypto.timingSafeEqual(expectedBuf, actualBuf)) {
+        pendingOtps.delete(cleanEmail);
+        return { valid: true };
+    }
+
+    record.attempts += 1;
+    return { valid: false, message: 'Incorrect verification code. Please check and try again.' };
 }
 
 module.exports = {
     sendOtpEmail,
     verifyOtpLocally,
-    saveOtpToFirebase,
     sanitizeEmailKey
 };

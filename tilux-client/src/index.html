@@ -12,9 +12,9 @@
     <!-- FontAwesome for icons -->
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
     <!-- Firebase SDKs -->
-    <script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-app-compat.js"></script>
-    <script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-auth-compat.js"></script>
-    <script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-database-compat.js"></script>
+    <script defer src="https://www.gstatic.com/firebasejs/10.12.0/firebase-app-compat.js"></script>
+    <script defer src="https://www.gstatic.com/firebasejs/10.12.0/firebase-auth-compat.js"></script>
+    <script defer src="https://www.gstatic.com/firebasejs/10.12.0/firebase-database-compat.js"></script>
 </head>
 
 <body>
@@ -55,6 +55,11 @@
                     <div class="form-header">
                         <h2 id="auth-card-title" class="form-title">Sign Up Account</h2>
                         <p id="auth-card-sub" class="form-subtitle">Enter your personal data to create your account.</p>
+                    </div>
+
+                    <div id="desktop-offline-banner" class="auth-alert" style="display: none; background: rgba(239, 68, 68, 0.15); border: 1px solid rgba(239, 68, 68, 0.4); color: #f87171; padding: 12px 16px; border-radius: 8px; margin-bottom: 16px; font-size: 13px;">
+                        <i class="fa-solid fa-triangle-exclamation" style="margin-right: 8px;"></i>
+                        <span>No Internet Connection. An active internet connection is required to authenticate your account and access Tilux.</span>
                     </div>
 
                     <div id="auth-error-msg" class="auth-alert" style="display: none;">
@@ -162,15 +167,15 @@
                 <h2>Choose Her Personality</h2>
                 <p>How do you want Tilux to talk to you?</p>
                 <div class="tone-grid">
-                    <div class="tone-card selected" onclick="selectToneCard(this, 'Sassy Gen-Z')">
-                        <i class="fa-solid fa-face-rolling-eyes"></i>
-                        <h4>Sassy Gen-Z</h4>
-                        <p>Playfully insulting and sarcastic.</p>
-                    </div>
-                    <div class="tone-card" onclick="selectToneCard(this, 'Professional')">
+                    <div class="tone-card selected" onclick="selectToneCard(this, 'Professional')">
                         <i class="fa-solid fa-user-tie"></i>
                         <h4>Professional</h4>
                         <p>Extremely polite and corporate.</p>
+                    </div>
+                    <div class="tone-card" onclick="selectToneCard(this, 'Sassy Gen-Z')">
+                        <i class="fa-solid fa-face-rolling-eyes"></i>
+                        <h4>Sassy Gen-Z</h4>
+                        <p>Playfully insulting and sarcastic.</p>
                     </div>
                     <div class="tone-card" onclick="selectToneCard(this, 'Joking')">
                         <i class="fa-solid fa-face-grin-tears"></i>
@@ -343,9 +348,10 @@
             <!-- Settings Button at Bottom of Sidebar -->
             <div class="sidebar-footer"
                 style="padding-top: 20px; flex-shrink: 0; border-top: 1px solid rgba(255,255,255,0.05);">
-                <button class="nav-btn" onclick="toggleSettings()"
-                    style="width: 100%; text-align: left; background: transparent; border: none; color: #a1a1aa; padding: 10px; cursor: pointer; border-radius: 8px; font-size: 14px; transition: 0.2s;">
-                    <i class="fa-solid fa-gear"></i> Settings
+                <button class="nav-btn settings-trigger-btn" onclick="toggleSettings()"
+                    style="width: 100%; text-align: left; background: transparent; border: none; color: #a1a1aa; padding: 10px; cursor: pointer; border-radius: 8px; font-size: 14px; transition: 0.2s; display: flex; align-items: center; justify-content: space-between;">
+                    <span><i class="fa-solid fa-gear"></i> Settings</span>
+                    <span id="settings-notifier-badge" class="settings-notifier-badge" style="display: none;"></span>
                 </button>
             </div>
         </aside>
@@ -359,7 +365,7 @@
                     </div>
                 </div>
                 <div class="top-actions">
-                    <!-- Modern Token & Wallet Multi-Widget -->
+                    <!-- Unified Token & Top Up Wallet Bar -->
                     <div id="desktopBillingPill" class="header-billing-widget" onclick="openWalletModal()"
                         title="Click for Token Billing & Top Up Wallet">
                         <div class="widget-balance-pill" id="desktopWidgetBalancePill">
@@ -370,14 +376,11 @@
                             <i class="fa-solid fa-coins token-icon"></i>
                             <span id="desktopBillingTokenText">0 tok</span>
                         </div>
+                        <span class="widget-topup-chip">
+                            <i class="fa-solid fa-plus"></i>
+                            <span>Top Up</span>
+                        </span>
                     </div>
-
-                    <!-- Top Up Action Button -->
-                    <button type="button" class="topup-action-btn" onclick="openWalletModal()"
-                        title="Top Up Wallet (Paystack & Flutterwave)">
-                        <i class="fa-solid fa-wallet"></i>
-                        <span class="btn-topup-label">Top Up</span>
-                    </button>
 
                     <button class="btn-outline-danger" onclick="clearChat()" title="Clear Chat"><i
                             class="fa-solid fa-trash"></i></button>
@@ -422,7 +425,7 @@
                     <div class="input-box">
                         <div class="input-top">
                             <i class="fa-solid fa-sparkles spark-icon"></i>
-                            <textarea id="user-input" placeholder="Ask Anything..." autocomplete="off" rows="1"></textarea>
+                            <textarea id="user-input" placeholder="Verifying authentication..." autocomplete="off" rows="1" disabled="true"></textarea>
                         </div>
                         <div class="input-bottom">
                             <div class="input-tools">
@@ -486,9 +489,11 @@
                         <div>
                             <div style="font-size: 13px; color: #fff; margin-bottom: 4px;"><b>PC Host IP:</b> <span
                                     id="remote-host-val">Detecting...</span></div>
-                            <div style="font-size: 12px; color: #a1a1aa; margin-bottom: 12px;"><b>Pair Token:</b> <code
+                            <div style="font-size: 12px; color: #a1a1aa; margin-bottom: 12px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap;"><b>Pair Token:</b> <code
                                     id="remote-token-val"
-                                    style="background: #27272a; padding: 2px 6px; border-radius: 4px; color: #00F2FE;">...</code>
+                                    style="background: #27272a; padding: 2px 8px; border-radius: 4px; color: #00F2FE; letter-spacing: 0.5px;">••••••••••••</code>
+                                <button type="button" id="toggle-pair-token-btn" class="token-action-icon-btn" onclick="togglePairTokenVisibility()" title="Show / Hide Pair Token"><i class="fa-solid fa-eye"></i></button>
+                                <button type="button" class="token-action-icon-btn" onclick="copyPairToken()" title="Copy Pair Token"><i class="fa-regular fa-copy"></i></button>
                             </div>
                             <button class="new-chat-btn" onclick="fetchQrPair()"
                                 style="margin: 0; font-size: 12px; padding: 6px 12px; margin-bottom: 8px;"><i
@@ -556,7 +561,7 @@
                     <div class="setting-row"
                         style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px;">
                         <div>
-                            <div style="font-size: 14px; color: #fff;">Wake Word Detection ("Hello Assitant", "Hey Tilux")</div>
+                            <div style="font-size: 14px; color: #fff;">Wake Word Detection ("Hey Tilux", "Hey Assistant")</div>
                             <div style="font-size: 12px; color: #a1a1aa; margin-top: 4px;">Listen offline in the background to automatically wake up.</div>
                         </div>
                         <label class="switch">
@@ -565,10 +570,23 @@
                         </label>
                     </div>
 
+                    <div class="setting-row"
+                        style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px;">
+                        <div>
+                            <div style="font-size: 14px; color: #fff;">Instant Offline Voice Mode (Local Vosk ~100ms)</div>
+                            <div style="font-size: 12px; color: #a1a1aa; margin-top: 4px;">Transcribe short spoken commands locally with near-zero delay before falling back to Whisper/Cloud STT.</div>
+                        </div>
+                        <label class="switch">
+                            <input type="checkbox" id="fast-offline-stt-toggle" onchange="saveSettings()">
+                            <span class="slider round"></span>
+                        </label>
+                    </div>
+
                     <div class="setting-row" style="margin-bottom: 20px;">
                         <div style="font-size: 14px; color: #fff; margin-bottom: 10px;">AI Voice Profile (Offline)</div>
                         <select id="tts-voice" onchange="saveSettings()"
                             style="width: 100%; padding: 12px; background: #09090b; border: 1px solid rgba(255,255,255,0.1); border-radius: 8px; color: #fff; font-family: inherit; font-size: 14px;">
+                            <option value="en-US-AriaNeural">US English (Aria Neural - Default)</option>
                             <option value="piper-model/en_US-lessac-medium.onnx">US English (Lessac - Professional Woman)</option>
                             <option value="piper-model/en_US-ryan-medium.onnx">US English (Ryan - Professional Man)</option>
                             <option value="piper-model/en_US-amy-medium.onnx">US English (Amy - Gen-Z Girl)</option>
@@ -580,8 +598,8 @@
                         <div style="font-size: 14px; color: #fff; margin-bottom: 10px;">AI Tone / Personality</div>
                         <select id="ai-tone" onchange="saveSettings()"
                             style="width: 100%; padding: 12px; background: #09090b; border: 1px solid rgba(255,255,255,0.1); border-radius: 8px; color: #fff; font-family: inherit; font-size: 14px;">
+                            <option value="Professional" selected>Professional</option>
                             <option value="Sassy Gen-Z">Sassy Gen-Z</option>
-                            <option value="Professional">Professional</option>
                             <option value="Joking">Joking</option>
                             <option value="Abusive">Abusive</option>
                             <option value="Emotional">Emotional</option>
@@ -622,6 +640,51 @@
                         </div>
                     </div>
                 </div>
+
+                <!-- Updates, Diagnostics & System Notices Card -->
+                <div class="settings-card"
+                    style="background: rgba(24,24,27,0.85); border: 1px solid rgba(168,85,247,0.22); border-radius: 12px; padding: 20px; margin-bottom: 24px;">
+                    <div style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; margin-bottom: 14px;">
+                        <h3 style="font-size: 16px; font-weight: 600; margin: 0; color: #e4e4e7; display: flex; align-items: center; gap: 8px;">
+                            <i class="fa-solid fa-bell" style="color: #a855f7;"></i> Updates &amp; System Notices
+                            <span id="app-version-pill" class="app-version-pill">v1.1.0</span>
+                        </h3>
+                        <div style="display: flex; gap: 8px;">
+                            <button type="button" id="btnCheckUpdates" class="new-chat-btn" onclick="checkAppUpdates(true)"
+                                style="margin: 0; font-size: 12px; padding: 6px 12px;">
+                                <i class="fa-solid fa-rotate"></i> Check for Updates
+                            </button>
+                            <button type="button" id="btnClearNotices" class="new-chat-btn" onclick="clearSystemNotices()"
+                                style="margin: 0; font-size: 12px; padding: 6px 12px; display: none;">
+                                <i class="fa-solid fa-check-double"></i> Clear
+                            </button>
+                        </div>
+                    </div>
+
+                    <div class="health-status-row">
+                        <span id="health-ai-pill" class="health-chip ok"><i class="fa-solid fa-brain"></i> AI: Operational</span>
+                        <span id="health-mic-pill" class="health-chip ok"><i class="fa-solid fa-microphone"></i> Wake Word: Checking...</span>
+                        <span id="health-tunnel-pill" class="health-chip"><i class="fa-solid fa-globe"></i> Remote: Checking...</span>
+                    </div>
+
+                    <div id="update-available-banner" class="update-banner-card" style="display: none;">
+                        <div style="flex: 1; min-width: 200px;">
+                            <div id="update-banner-title" style="font-size: 14px; font-weight: 600; color: #fff;">New Update Available</div>
+                            <div id="update-banner-notes" style="font-size: 12px; color: #d4d4d8; margin-top: 4px; white-space: pre-line; max-height: 75px; overflow-y: auto;"></div>
+                            <div id="update-download-progress-wrap" class="update-progress-wrap" style="display: none;">
+                                <div class="update-progress-track"><div id="update-progress-fill" class="update-progress-fill"></div></div>
+                                <span id="update-progress-label" class="update-progress-label">Starting download...</span>
+                            </div>
+                        </div>
+                        <button type="button" id="btnDownloadUpdate" class="btn-download-update" onclick="openUpdateDownload()">
+                            <i class="fa-solid fa-download"></i> Download &amp; Install
+                        </button>
+                    </div>
+
+                    <div id="system-notices-feed" class="notices-feed-list">
+                        <div style="font-size: 12px; color: #71717a;">No active system errors or alerts.</div>
+                    </div>
+                </div>
             </div>
         </main>
     </div>
@@ -637,8 +700,7 @@
                     </div>
 
                     <h1 class="banner-title">Wallet & Billing</h1>
-                    <p class="banner-subtitle">Manage your AI token balance and fund your wallet instantly via Paystack
-                        or Flutterwave.</p>
+                    <p class="banner-subtitle">Manage your AI token balance and fund your wallet instantly via Paystack.</p>
 
                     <div class="banner-steps-stack">
                         <div class="step-pill active" id="modalTrialPill">
@@ -712,6 +774,11 @@
                     <i class="fa-solid fa-shield-halved"></i>
                     <span id="btnPayText">Proceed to Paystack ($1.00 USD)</span>
                 </button>
+                <button type="button" id="btnManualVerifyPay" class="btn-verify-secondary" onclick="manualVerifyPayment()"
+                    style="display: none; margin-top: 8px;">
+                    <i class="fa-solid fa-rotate"></i>
+                    <span>Verify Last Payment</span>
+                </button>
 
                 <!-- History Section -->
                 <div class="wallet-history-section" style="margin-top: 40px; padding-top: 20px; border-top: 1px solid var(--border-color);">
@@ -731,6 +798,19 @@
         <img id="imagePreviewImg" class="image-preview-content" src="" alt="Preview">
     </div>
 
+    <!-- Custom Non-Blocking Confirm Modal -->
+    <div id="tiluxConfirmModal" class="tilux-confirm-overlay hidden">
+        <div class="tilux-confirm-box">
+            <h4 id="tiluxConfirmTitle" class="tilux-confirm-title">Confirm Action</h4>
+            <p id="tiluxConfirmMessage" class="tilux-confirm-message"></p>
+            <div class="tilux-confirm-actions">
+                <button type="button" id="tiluxConfirmCancelBtn" class="tilux-confirm-btn cancel">Cancel</button>
+                <button type="button" id="tiluxConfirmOkBtn" class="tilux-confirm-btn confirm">Confirm</button>
+            </div>
+        </div>
+    </div>
+
+    <script src="./socket.io.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
     <script src="./script.js"></script>
 </body>

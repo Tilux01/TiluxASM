@@ -15,12 +15,21 @@ def noalsaerr():
     try:
         import platform
         if platform.system() == "Linux":
-            asound = cdll.LoadLibrary('libasound.so')
-            asound.snd_lib_error_set_handler(c_error_handler)
-            yield
-            asound.snd_lib_error_set_handler(None)
-        else:
-            yield
+            asound = None
+            for lib_name in ("libasound.so.2", "libasound.so"):
+                try:
+                    asound = cdll.LoadLibrary(lib_name)
+                    break
+                except Exception:
+                    continue
+            if asound is not None:
+                asound.snd_lib_error_set_handler(c_error_handler)
+                try:
+                    yield
+                finally:
+                    asound.snd_lib_error_set_handler(None)
+                return
+        yield
     except Exception:
         yield
 
@@ -138,15 +147,10 @@ def resolve_piper_path(voice: str) -> str:
 
 def _generate_audio_sync(text: str, voice: str, speed: str) -> bytes:
     try:
-        import json
-        if os.path.exists("settings.json"):
-            with open("settings.json", "r") as f:
-                settings = json.load(f)
-        else:
-            settings = {}
+        settings = get_voice_settings()
         default_engine = "edge" if ("Neural" in voice or not voice.endswith(".onnx")) else "piper"
         tts_engine = settings.get("tts_engine", default_engine)
-    except:
+    except Exception:
         tts_engine = "edge" if ("Neural" in voice or not voice.endswith(".onnx")) else "piper"
         
     if tts_engine == "edge" or "Neural" in voice or not voice.endswith(".onnx"):
@@ -234,7 +238,7 @@ def clean_speech_text(text: str) -> str:
     clean = re.sub(r'```[\s\S]*?```', '', clean)
     clean = re.sub(r'`[^`]+`', '', clean)
     clean = re.sub(r'https?://[^\s]+', '', clean)
-    clean = re.sub(r'/[a-zA-Z0-9_./-]+', '', clean)
+    clean = re.sub(r'(?<![a-zA-Z0-9])/[a-zA-Z0-9_./-]+', '', clean)
     clean = re.sub(r'[*_~`#>]', '', clean).strip()
     return clean
 
@@ -603,25 +607,67 @@ def terminate_active_audio():
         subprocess.run("pkill -9 spd-say 2>/dev/null || killall -9 spd-say 2>/dev/null || true", shell=True)
 
 def get_voice_settings():
-    """Reads settings.json directly without relying on external module state."""
+    """Reads settings.json directly from DATA_DIR or BASE_DIR without relying on external module state."""
     settings = {"tts_enabled": True, "tts_voice": "piper-model/en_US-lessac-medium.onnx", "tts_speed": "+20%"}
-    if os.path.exists("settings.json"):
-        try:
-            with open("settings.json", "r") as f:
-                settings.update(json.load(f))
-        except Exception:
-            pass
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    data_dir = os.environ.get("TILUX_USER_DATA_DIR") or base_dir
+    for cfg_path in (os.path.join(data_dir, "settings.json"), os.path.join(base_dir, "settings.json")):
+        if os.path.exists(cfg_path):
+            try:
+                with open(cfg_path, "r") as f:
+                    loaded = json.load(f)
+                    if isinstance(loaded, dict):
+                        settings.update(loaded)
+                break
+            except Exception:
+                pass
     return settings
 
 _cached_piper_voice = None
 _cached_piper_model_path = None
+_vosk_stt_model = None
+_vosk_last_used = 0.0
+
+_VOICE_MODEL_IDLE_TTL = 600.0
+_piper_last_used = 0.0
+_whisper_last_used = 0.0
+_voice_model_lock = threading.Lock()
+_voice_reaper_started = False
+
+def unload_idle_voice_models(force: bool = False):
+    """Releases cached Piper ONNX, Whisper & Vosk STT models from RAM after prolonged inactivity."""
+    global _cached_piper_voice, _cached_piper_model_path, _whisper_model, _vosk_stt_model
+    import time
+    now = time.monotonic()
+    with _voice_model_lock:
+        if _cached_piper_voice is not None and (force or (now - _piper_last_used) >= _VOICE_MODEL_IDLE_TTL):
+            _cached_piper_voice = None
+            _cached_piper_model_path = None
+        if _whisper_model is not None and (force or (now - _whisper_last_used) >= _VOICE_MODEL_IDLE_TTL):
+            _whisper_model = None
+        if _vosk_stt_model is not None and (force or (now - _vosk_last_used) >= _VOICE_MODEL_IDLE_TTL):
+            _vosk_stt_model = None
+
+def _ensure_voice_reaper():
+    global _voice_reaper_started
+    if _voice_reaper_started:
+        return
+    _voice_reaper_started = True
+    import time, threading
+    def _reaper():
+        while True:
+            time.sleep(60.0)
+            unload_idle_voice_models(force=False)
+    threading.Thread(target=_reaper, daemon=True).start()
 
 def get_piper_voice(model_path: str = None):
-    global _cached_piper_voice, _cached_piper_model_path
+    global _cached_piper_voice, _cached_piper_model_path, _piper_last_used
+    import time
+    _ensure_voice_reaper()
     if model_path is None:
         settings = get_voice_settings()
         model_path = settings.get("tts_voice", "piper-model/en_US-lessac-medium.onnx")
-        
+
     if not model_path or "Neural" in model_path or not model_path.endswith(".onnx"):
         model_path = "piper-model/en_US-lessac-medium.onnx"
 
@@ -651,44 +697,103 @@ def get_piper_voice(model_path: str = None):
         else:
             resolved_path = resolve_piper_path("piper-model/en_US-lessac-medium.onnx")
 
-    if _cached_piper_voice is None or _cached_piper_model_path != resolved_path:
-        try:
-            from piper import PiperVoice
-            print(f"[Voice] Loading Piper ONNX voice into RAM ({resolved_path})...")
-            _cached_piper_voice = PiperVoice.load(resolved_path)
-            _cached_piper_model_path = resolved_path
-            print("[Voice] Piper ONNX voice loaded successfully!")
-        except Exception as e:
-            print(f"[Voice] Error loading in-memory Piper voice: {e}")
-            _cached_piper_voice = None
-            
-    return _cached_piper_voice
+    with _voice_model_lock:
+        _piper_last_used = time.monotonic()
+        if _cached_piper_voice is None or _cached_piper_model_path != resolved_path:
+            try:
+                from piper import PiperVoice
+                print(f"[Voice] Loading Piper ONNX voice into RAM ({resolved_path})...")
+                _cached_piper_voice = PiperVoice.load(resolved_path)
+                _cached_piper_model_path = resolved_path
+                print("[Voice] Piper ONNX voice loaded successfully!")
+            except Exception as e:
+                print(f"[Voice] Error loading in-memory Piper voice: {e}")
+                _cached_piper_voice = None
+        return _cached_piper_voice
 
 _whisper_model = None
 
+def get_vosk_stt_model():
+    """Lazily load and cache offline Vosk model (~40MB) for instant local command transcription."""
+    global _vosk_stt_model, _vosk_last_used
+    import time
+    _ensure_voice_reaper()
+    with _voice_model_lock:
+        _vosk_last_used = time.monotonic()
+        if _vosk_stt_model is None:
+            try:
+                import wake_word
+                from vosk import Model
+                model_path = getattr(getattr(wake_word, "wake_engine", None), "model_path", None)
+                if not model_path or not os.path.exists(model_path):
+                    base_dir = os.path.dirname(os.path.abspath(__file__))
+                    for cand in (
+                        os.path.join(os.environ.get("TILUX_USER_DATA_DIR") or base_dir, "vosk-model"),
+                        os.path.join(base_dir, "vosk-model"),
+                        os.path.expanduser("~/.cache/tilux/vosk-model"),
+                    ):
+                        if os.path.isdir(cand):
+                            model_path = cand
+                            break
+                if model_path and os.path.exists(model_path):
+                    _vosk_stt_model = Model(model_path)
+            except Exception as e:
+                print(f"[Voice] Vosk STT init notice: {e}")
+        return _vosk_stt_model
+
+
+def transcribe_vosk_fast(audio_np, sample_rate: int = 16000) -> str:
+    """Fast local offline Vosk speech recognition (~50-120ms, zero network latency)."""
+    model = get_vosk_stt_model()
+    if not model:
+        return ""
+    try:
+        import numpy as np
+        import time
+        from vosk import KaldiRecognizer
+        t0 = time.time()
+        pcm = (np.clip(audio_np, -1.0, 1.0) * 32767).astype(np.int16).tobytes()
+        rec = KaldiRecognizer(model, sample_rate)
+        step = 8000
+        for i in range(0, len(pcm), step):
+            rec.AcceptWaveform(pcm[i:i + step])
+        final_res = json.loads(rec.FinalResult())
+        text = str(final_res.get("text") or "").strip()
+        if text:
+            print(f"[Voice] Fast Offline Vosk STT ({time.time() - t0:.2f}s): '{text}'")
+        return text
+    except Exception as e:
+        print(f"[Voice] Fast Vosk STT notice: {e}")
+        return ""
+
+
 def get_whisper_model():
-    global _whisper_model
-    if _whisper_model is None:
-        try:
-            print("[Voice] Loading Whisper AI into RAM (first time only, please wait 2 seconds)...")
-            from faster_whisper import WhisperModel
-            import os
-            # Use tiny.en for blazing fast CPU inference and utilize all cores
-            _whisper_model = WhisperModel("tiny.en", device="cpu", compute_type="int8", cpu_threads=os.cpu_count() or 4)
-        except Exception as e:
-            print(f"[Voice] Failed to load Whisper: {e}")
-    return _whisper_model
+    global _whisper_model, _whisper_last_used
+    import time
+    _ensure_voice_reaper()
+    with _voice_model_lock:
+        _whisper_last_used = time.monotonic()
+        if _whisper_model is None:
+            try:
+                print("[Voice] Loading Whisper AI into RAM (first time only, please wait 2 seconds)...")
+                from faster_whisper import WhisperModel
+                import os
+                _whisper_model = WhisperModel("tiny.en", device="cpu", compute_type="int8", cpu_threads=os.cpu_count() or 4)
+            except Exception as e:
+                print(f"[Voice] Failed to load Whisper: {e}")
+        return _whisper_model
 
 def init_voice_models():
-    """Preloads Whisper, Piper, and warms up Groq client into RAM in background so first wake word is instant."""
+    """Warms up Groq client immediately and preloads Piper only when offline ONNX TTS is enabled."""
     import threading
     def _loader():
         try:
             get_groq_client()
-            get_whisper_model()
             settings = get_voice_settings()
-            tts_voice = settings.get("tts_voice", "piper-model/en_US-lessac-medium.onnx")
-            get_piper_voice(tts_voice)
+            if settings.get("tts_enabled", True):
+                tts_voice = settings.get("tts_voice", "piper-model/en_US-lessac-medium.onnx")
+                if tts_voice.endswith(".onnx"):
+                    get_piper_voice(tts_voice)
         except Exception as e:
             print(f"[Voice] Model preload notice: {e}")
     threading.Thread(target=_loader, daemon=True).start()
@@ -716,7 +821,7 @@ def get_groq_client():
         _cached_groq_client = OpenAI(
             base_url="https://api.groq.com/openai/v1",
             api_key=groq_key,
-            timeout=4.5
+            timeout=3.5
         )
         return _cached_groq_client
     except Exception as e:
@@ -798,65 +903,94 @@ def _filter_echo(text: str) -> str:
                 return ""
     return text
 
-def listen(on_recording_done=None) -> str:
+def listen(on_recording_done=None, in_wake_session: bool = False) -> str:
     """Listens to the microphone using ultra-fast dynamic VAD and returns transcribed text."""
-    model = get_whisper_model()
-    if not model:
-        return ""
-
     import time
     # 1. Acoustic Self-Hearing Guard: Wait only if TTS audio is actively playing on speakers
     t_wait_start = time.time()
     while is_speech_active() and (time.time() - t_wait_start) < 5.0:
         time.sleep(0.04)
 
-    # 2. Reverb & sound card DMA output buffer settle guard
+    # 2. Reverb & sound card DMA output buffer settle guard (only if TTS actually played recently)
     now = time.time()
-    since_tts = now - _last_tts_end_time
-    if since_tts < 0.40:
-        time.sleep(max(0.05, 0.40 - since_tts))
+    if _last_tts_end_time > 0.0:
+        since_tts = now - _last_tts_end_time
+        if since_tts < 0.35:
+            time.sleep(max(0.03, 0.35 - since_tts))
         
-    hw_rate = 16000
+    import numpy as np
+    import platform
     try:
-        sd.check_input_settings(samplerate=16000, channels=1, dtype='float32')
+        from wake_word import ensure_audio_dll_paths
+        ensure_audio_dll_paths()
     except Exception:
-        candidates = [48000, 44100, 32000, 22050]
+        pass
+    try:
+        import sounddevice as sd
+    except (ImportError, OSError) as sd_err:
+        print(f"[Voice] Audio input library unavailable: {sd_err}")
+        return ""
+
+    # Short settle window when switching directly from wake-word stream to capture stream
+    time.sleep(0.04)
+
+    def _select_input_stream_params():
+        dev_idx = None
         try:
-            dev_info = sd.query_devices(kind='input')
-            preferred = int(dev_info.get('default_samplerate', 48000))
-            if preferred in candidates:
-                candidates.remove(preferred)
-            candidates.insert(0, preferred)
+            default_info = sd.query_devices(kind='input')
+            def_name = str(default_info.get('name', '')).lower()
+            if platform.system() == "Linux" and "monitor" in def_name:
+                for idx, dev in enumerate(sd.query_devices()):
+                    if int(dev.get("max_input_channels", 0)) > 0 and "monitor" not in str(dev.get("name", "")).lower():
+                        dev_idx = idx
+                        break
+            else:
+                dev_idx = default_info.get('index', None)
         except Exception:
             pass
-        for cand in candidates:
-            try:
-                sd.check_input_settings(samplerate=cand, channels=1, dtype='float32')
-                hw_rate = cand
-                break
-            except Exception:
-                continue
 
+        candidates = [16000, 48000, 44100, 32000, 22050]
+        max_ch = 2
+        try:
+            dev_info = sd.query_devices(dev_idx, kind='input') if dev_idx is not None else sd.query_devices(kind='input')
+            preferred = int(dev_info.get('default_samplerate', 48000))
+            max_ch = max(1, min(2, int(dev_info.get('max_input_channels', 1))))
+            if preferred in candidates and preferred != 16000:
+                candidates.remove(preferred)
+                candidates.insert(1, preferred)
+            elif preferred > 0 and preferred not in candidates:
+                candidates.insert(1, preferred)
+        except Exception:
+            pass
+
+        for ch in ([1, 2] if max_ch >= 2 else [1]):
+            for cand in candidates:
+                try:
+                    sd.check_input_settings(device=dev_idx, samplerate=cand, channels=ch, dtype='float32')
+                    return dev_idx, cand, ch
+                except Exception:
+                    continue
+        return dev_idx, 16000, 1
+
+    dev_idx, hw_rate, hw_channels = _select_input_stream_params()
     sample_rate = 16000
-    print(f"[Voice] Listening for user speech (recording at {hw_rate}Hz)...")
-    
+    print(f"[Voice] Listening for user speech (recording at {hw_channels}ch {hw_rate}Hz)...")
+
     audio_buffer = []
     
-    import numpy as np
-    import sounddevice as sd
+    chunk_sec = 0.05
+    frames_per_chunk = int(hw_rate * chunk_sec) # 50ms chunks for responsive VAD cutoff
     
-    frames_per_chunk = int(hw_rate * 0.10) # 0.10 seconds per chunk
-    chunk_sec = 0.10
-    
-    SILENCE_DURATION = 0.85     # Seconds of trailing silence to finalize recording (~850ms natural pause)
-    MAX_RECORD_DURATION = 15.0  # Max seconds for a single voice utterance (avoids giant audio buffers)
-    INITIAL_TIMEOUT = 25.0      # Stays awake 25s if user hasn't started speaking before auto-closing
-    POST_SPEECH_TIMEOUT = 1.8   # Safety cutoff 1.8s after user stops speaking even if room has ambient hum
+    SILENCE_DURATION = 0.55     # Trailing silence before cutoff (~550ms natural pause)
+    MAX_RECORD_DURATION = 15.0  # Max seconds for a single voice utterance
+    INITIAL_TIMEOUT = 25.0      # Stays awake 25s if user hasn't started speaking
+    POST_SPEECH_TIMEOUT = 1.35  # Safety cutoff after speech if room has ambient fan noise
     
     max_silence_chunks = int(SILENCE_DURATION / chunk_sec)
     max_chunks = int(MAX_RECORD_DURATION / chunk_sec)
     initial_timeout_chunks = int(INITIAL_TIMEOUT / chunk_sec)
-    min_speech_chunks = int(0.20 / chunk_sec) # At least 2 chunks (~200ms) of sustained speech
+    min_speech_chunks = int(0.20 / chunk_sec) # At least ~200ms sustained speech
+    pre_roll_chunks = 4                       # Keep only ~200ms pre-speech roll so dead silence isn't uploaded
     
     silence_chunks_count = 0
     speech_chunks_count = 0
@@ -881,19 +1015,24 @@ def listen(on_recording_done=None) -> str:
     except Exception:
         pass
     
-    try:
+    def _record_with_stream():
+        nonlocal audio_buffer, has_spoken, silence_chunks_count, speech_chunks_count, last_speech_time, peak_speech_rms
+        nonlocal ambient_samples, ambient_floor, dynamic_speech_threshold, dynamic_silence_threshold, is_calibrated
+        nonlocal zi
         with noalsaerr():
-            with sd.InputStream(samplerate=hw_rate, channels=1, dtype='float32', blocksize=frames_per_chunk) as stream:
-                # Discard initial capture buffer frames (flushes ADC click / sound card startup transient)
-                for _ in range(2):
-                    try:
-                        stream.read(frames_per_chunk)
-                    except Exception:
-                        pass
+            with sd.InputStream(device=dev_idx, samplerate=hw_rate, channels=hw_channels, dtype='float32', blocksize=frames_per_chunk) as stream:
+                # Discard first capture frame (flushes ADC startup transient)
+                try:
+                    stream.read(frames_per_chunk)
+                except Exception:
+                    pass
 
                 for chunk_idx in range(max_chunks):
                     chunk, overflowed = stream.read(frames_per_chunk)
-                    chunk = np.squeeze(chunk)
+                    if hw_channels > 1 and chunk.ndim > 1:
+                        chunk = np.mean(chunk, axis=1).astype(np.float32)
+                    else:
+                        chunk = np.squeeze(chunk)
 
                     # Apply 160Hz high-pass filter to strip low-frequency hum/rumble
                     if sos is not None and zi is not None:
@@ -905,14 +1044,18 @@ def listen(on_recording_done=None) -> str:
                         clean_chunk = chunk
 
                     audio_buffer.append(clean_chunk)
+                    if not has_spoken and len(audio_buffer) > pre_roll_chunks:
+                        del audio_buffer[:-pre_roll_chunks]
                     
                     # Immediately exit if user closed popup or aborted
                     import sys
                     if "server" in sys.modules:
                         srv = sys.modules["server"]
-                        if hasattr(srv, "brain") and (getattr(srv.brain, "abort_flag", False) or not getattr(srv, "is_voice_assistant_active", True)):
+                        aborted_by_flag = hasattr(srv, "brain") and getattr(srv.brain, "abort_flag", False)
+                        widget_closed = bool(in_wake_session and not getattr(srv, "is_voice_assistant_active", True))
+                        if aborted_by_flag or widget_closed:
                             print("[Voice] Recording aborted by user / widget closed.")
-                            return ""
+                            return "ABORTED"
                     
                     rms = float(np.sqrt(np.mean(clean_chunk**2)))
                     now = time.time()
@@ -951,13 +1094,13 @@ def listen(on_recording_done=None) -> str:
                         else:
                             silence_chunks_count += 1
                             # Transient noise / click rejection:
-                            # If we triggered on a brief spike (< min_speech_chunks) and silence immediately resumes for 5 chunks (~500ms),
+                            # If we triggered on a brief spike (< min_speech_chunks) and silence immediately resumes for ~400ms,
                             # it was an isolated room blip or echo tail, NOT human speech. Reset and continue waiting!
-                            if speech_chunks_count < min_speech_chunks and silence_chunks_count >= 5:
+                            if speech_chunks_count < min_speech_chunks and silence_chunks_count >= 8:
                                 has_spoken = False
                                 speech_chunks_count = 0
                                 silence_chunks_count = 0
-                                audio_buffer = audio_buffer[-2:]
+                                audio_buffer = audio_buffer[-pre_roll_chunks:]
                             
                     # 3. Cutoff when speech is complete
                     if has_spoken and speech_chunks_count >= min_speech_chunks:
@@ -983,7 +1126,28 @@ def listen(on_recording_done=None) -> str:
                     # 4. Timeout if user triggered wake word but never spoke
                     if not has_spoken and chunk_idx >= initial_timeout_chunks:
                         print(f"[Voice] Initial timeout: No speech detected within {INITIAL_TIMEOUT:.0f}s.")
-                        return ""
+                        return "TIMEOUT"
+        return "OK"
+
+    try:
+        try:
+            rec_state = _record_with_stream()
+        except Exception as portaudio_err:
+            # Re-initialize PortAudio once if driver hadn't released handle yet or device changed
+            print(f"[Voice] Audio stream retry after error: {portaudio_err}")
+            try:
+                sd._terminate()
+                sd._initialize()
+            except Exception:
+                pass
+            time.sleep(0.25)
+            dev_idx, hw_rate, hw_channels = _select_input_stream_params()
+            frames_per_chunk = int(hw_rate * chunk_sec)
+            audio_buffer = []
+            rec_state = _record_with_stream()
+
+        if rec_state in ("ABORTED", "TIMEOUT"):
+            return ""
                         
         if not has_spoken or not audio_buffer:
             return ""
@@ -992,9 +1156,15 @@ def listen(on_recording_done=None) -> str:
 
         # Resample to 16000Hz if recorded at hardware rate (e.g. 48kHz or 44.1kHz)
         if hw_rate != 16000:
-            target_len = int(round(len(audio_np) * 16000 / hw_rate))
-            indices = np.linspace(0, len(audio_np) - 1, target_len)
-            audio_np = np.interp(indices, np.arange(len(audio_np)), audio_np).astype(np.float32)
+            if hw_rate in (32000, 48000):
+                factor = hw_rate // 16000
+                usable_n = (len(audio_np) // factor) * factor
+                if usable_n > 0:
+                    audio_np = audio_np[:usable_n].reshape(-1, factor).mean(axis=1).astype(np.float32)
+            else:
+                target_len = int(round(len(audio_np) * 16000 / hw_rate))
+                indices = np.linspace(0, len(audio_np) - 1, target_len)
+                audio_np = np.interp(indices, np.arange(len(audio_np)), audio_np).astype(np.float32)
 
         # Discard audio if total captured length is too short to be speech (< 0.20s)
         if len(audio_np) < int(sample_rate * 0.20):
@@ -1022,6 +1192,12 @@ def listen(on_recording_done=None) -> str:
             "Subtitles by", "Subscribe", "Please subscribe"
         }
 
+        # 0. Optional Instant Offline Voice Mode (Local Vosk ~100ms, enabled in Settings)
+        if get_voice_settings().get("use_fast_offline_stt", False):
+            vosk_text = transcribe_vosk_fast(audio_np, sample_rate)
+            if vosk_text and vosk_text not in GENERIC_HALLUCINATIONS:
+                return _filter_echo(vosk_text)
+
         # 1. Ultra-Fast Groq Cloud Whisper (~100-300ms on Groq LPUs)
         groq_text = transcribe_groq_whisper(audio_np, sample_rate)
         if groq_text:
@@ -1045,28 +1221,20 @@ def listen(on_recording_done=None) -> str:
         except Exception as fast_err:
             print(f"[Voice] Google STT unavailable ({fast_err}). Using Faster-Whisper fallback...")
 
-        # 3. Resilient Offline Fallback (Faster-Whisper on-device CPU)
+        # 3. Resilient Offline Fallback (Faster-Whisper on-device CPU, loaded lazily only when needed)
+        model = get_whisper_model()
+        if not model:
+            return ""
         print("[Voice] Faster-Whisper transcribing speech...")
-        try:
-            segments, info = model.transcribe(
-                audio_np, 
-                beam_size=1, 
-                best_of=1, 
-                condition_on_previous_text=False, 
-                vad_filter=True,
-                vad_parameters=dict(min_silence_duration_ms=450),
-                language="en"
-            )
-            text = " ".join([segment.text for segment in segments]).strip()
-        except Exception:
-            segments, info = model.transcribe(
-                audio_np, 
-                beam_size=1, 
-                best_of=1, 
-                condition_on_previous_text=False, 
-                language="en"
-            )
-            text = " ".join([segment.text for segment in segments]).strip()
+        segments, info = model.transcribe(
+            audio_np,
+            beam_size=1,
+            best_of=1,
+            condition_on_previous_text=False,
+            vad_filter=False,
+            language="en"
+        )
+        text = " ".join([segment.text for segment in segments]).strip()
         if text in GENERIC_HALLUCINATIONS:
             return ""
         print(f"[Voice] Faster-whisper transcript: '{text}'")

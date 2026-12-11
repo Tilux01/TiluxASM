@@ -341,19 +341,74 @@ class WindowsProtocol:
             cmd = "spotify.exe"
             is_known = True
 
-        # If not in built-in list, verify that the binary or file exists on Windows
+        # If not in built-in list, check ms- URI, existing path, PATH binary, Windows Start Menu shortcuts, App Paths, or Appx
         if not is_known:
             if cmd.startswith("ms-") or os.path.exists(cmd):
                 is_known = True
             elif shutil.which(cmd) or shutil.which(f"{cmd}.exe"):
                 is_known = True
             else:
-                return {
-                    "status": "error",
-                    "os": "Windows",
-                    "action": "open_app",
-                    "output": f"Application '{app_or_path}' not recognized or installed on Windows."
-                }
+                # Search Start Menu .lnk shortcuts
+                start_dirs = [
+                    os.path.join(os.environ.get("ProgramData", ""), "Microsoft", "Windows", "Start Menu", "Programs"),
+                    os.path.join(os.environ.get("APPDATA", ""), "Microsoft", "Windows", "Start Menu", "Programs"),
+                ]
+                target_norm = "".join(c for c in app_clean if c.isalnum())
+                for s_dir in start_dirs:
+                    if s_dir and os.path.isdir(s_dir):
+                        for root_dir, _, files in os.walk(s_dir):
+                            for fn in files:
+                                if fn.lower().endswith(".lnk"):
+                                    fn_norm = "".join(c for c in fn[:-4].lower() if c.isalnum())
+                                    if fn_norm == target_norm or (len(target_norm) >= 4 and target_norm in fn_norm):
+                                        cmd = os.path.join(root_dir, fn)
+                                        is_known = True
+                                        break
+                            if is_known:
+                                break
+                    if is_known:
+                        break
+
+                # Fallback to Windows Registry App Paths & UWP StartApps
+                if not is_known:
+                    try:
+                        import winreg
+                        for root_hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+                            for candidate in (cmd, f"{cmd}.exe"):
+                                try:
+                                    with winreg.OpenKey(root_hive, f"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\{candidate}") as k:
+                                        reg_val, _ = winreg.QueryValueEx(k, "")
+                                        if reg_val and os.path.exists(reg_val.strip('"')):
+                                            cmd = reg_val.strip('"')
+                                            is_known = True
+                                            break
+                                except OSError:
+                                    continue
+                            if is_known:
+                                break
+                    except Exception:
+                        pass
+
+                if not is_known:
+                    try:
+                        ps_query = app_clean.replace("'", "''")
+                        res = subprocess.run(
+                            ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+                             f"$a = Get-StartApps | Where-Object {{ $_.Name -like '*{ps_query}*' }} | Select-Object -First 1; if ($a) {{ Start-Process ('shell:AppsFolder\\' + $a.AppID); 'FOUND' }}"],
+                            capture_output=True, text=True, timeout=6
+                        )
+                        if "FOUND" in (res.stdout or ""):
+                            return {"status": "success", "os": "Windows", "action": "open_app", "output": f"Launched {app_or_path}"}
+                    except Exception:
+                        pass
+
+                if not is_known:
+                    return {
+                        "status": "error",
+                        "os": "Windows",
+                        "action": "open_app",
+                        "output": f"Application '{app_or_path}' not recognized or installed on Windows."
+                    }
 
         # Try native ShellExecute first (completely eliminates cmd.exe popping up)
         args_str = " ".join(args) if args else ""
@@ -481,6 +536,54 @@ class WindowsProtocol:
             return output
         except Exception as e:
             return f"Windows command execution failed: {str(e)}"
+
+    @classmethod
+    def find_ui_element(cls, target_text: str, app_name: str = "") -> dict | None:
+        """Fast Windows UI Automation lookup before falling back to screenshot OCR."""
+        needle = (target_text or "").strip().lower()
+        if not needle:
+            return None
+        try:
+            from pywinauto import Desktop
+            desk = Desktop(backend="uia")
+            win = None
+            if app_name:
+                app_low = app_name.lower().strip()
+                for w in desk.windows():
+                    try:
+                        title = (w.window_text() or "").lower()
+                        if app_low in title:
+                            win = w
+                            break
+                    except Exception:
+                        continue
+            roots = [win] if win else desk.windows()[:5]
+            checked = 0
+            for root in roots:
+                if root is None:
+                    continue
+                for ctrl in root.descendants():
+                    checked += 1
+                    if checked > 250:
+                        break
+                    try:
+                        txt = (ctrl.window_text() or getattr(ctrl.element_info, "name", "") or "").strip()
+                        if not txt or needle not in txt.lower():
+                            continue
+                        rect = ctrl.rectangle()
+                        if rect.width() <= 0 or rect.height() <= 0:
+                            continue
+                        return {
+                            "cx": int((rect.left + rect.right) // 2),
+                            "cy": int((rect.top + rect.bottom) // 2),
+                            "matched_text": txt,
+                            "engine": "Win32-UIA"
+                        }
+                    except Exception:
+                        continue
+        except Exception:
+            pass
+        return None
 
 
 # =====================================================================
@@ -643,6 +746,55 @@ class MacOSProtocol:
         except Exception as e:
             return f"macOS command execution failed: {str(e)}"
 
+    @classmethod
+    def find_ui_element(cls, target_text: str, app_name: str = "") -> dict | None:
+        """Fast macOS Accessibility tree lookup via System Events before falling back to OCR."""
+        needle = (target_text or "").replace('"', '').replace('\\', '').strip()
+        app_clean = (app_name or "").replace('"', '').replace('\\', '').strip()
+        if not needle:
+            return None
+        jxa = f"""
+        const se = Application("System Events");
+        const needle = {json.dumps(needle.lower())};
+        const appName = {json.dumps(app_clean.lower())};
+        const procs = appName
+          ? se.applicationProcesses().filter(p => p.name().toLowerCase().includes(appName))
+          : [se.applicationProcesses.whose({{frontmost: true}})()[0]].filter(Boolean);
+        let found = null;
+        for (const p of procs) {{
+          try {{
+            const elems = p.entireContents();
+            const lim = Math.min(elems.length, 150);
+            for (let i = 0; i < lim; i++) {{
+              const el = elems[i];
+              try {{
+                const nm = String(el.name() || el.title() || "").trim();
+                if (!nm || !nm.toLowerCase().includes(needle)) continue;
+                const pos = el.position();
+                const sz = el.size();
+                if (pos && sz && sz[0] > 0 && sz[1] > 0) {{
+                  found = {{ cx: Math.round(pos[0] + sz[0] / 2), cy: Math.round(pos[1] + sz[1] / 2), matched_text: nm }};
+                  break;
+                }}
+              }} catch (e) {{}}
+            }}
+          }} catch (e) {{}}
+          if (found) break;
+        }}
+        JSON.stringify(found);
+        """
+        try:
+            res = subprocess.run(["osascript", "-l", "JavaScript", "-e", jxa], capture_output=True, text=True, timeout=2.5)
+            out = (res.stdout or "").strip()
+            if out and out != "null":
+                parsed = json.loads(out)
+                if isinstance(parsed, dict) and "cx" in parsed and "cy" in parsed:
+                    parsed["engine"] = "macOS-AX"
+                    return parsed
+        except Exception:
+            pass
+        return None
+
 
 # =====================================================================
 # 3. LINUX PROTOCOL
@@ -804,26 +956,62 @@ class LinuxProtocol:
                 return {"status": "success", "os": "Linux", "action": "open_app", "output": f"Launched {c}"}
 
         # Check all standard Linux desktop application directories (.desktop files)
-        clean_no_space = app_clean.replace(" ", "")
+        clean_no_space = app_clean.replace(" ", "").replace("-", "").replace("_", "")
         search_dirs = ["/usr/share/applications", os.path.expanduser("~/.local/share/applications"), "/var/lib/flatpak/exports/share/applications"]
+        best_match = None
+        best_score = 0
         for d in search_dirs:
             if os.path.exists(d):
                 for f in os.listdir(d):
-                    if f.endswith(".desktop"):
-                        fn_clean = f.lower().replace(".desktop", "").replace("-", "").replace("_", "")
-                        if clean_no_space in fn_clean or fn_clean in clean_no_space:
-                            desk_path = os.path.join(d, f)
-                            desk_id = f.replace(".desktop", "")
-                            try:
-                                if shutil.which("gtk-launch"):
-                                    subprocess.Popen(["gtk-launch", desk_id], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                                elif shutil.which("gio"):
-                                    subprocess.Popen(["gio", "launch", desk_path], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                                else:
-                                    subprocess.Popen(["xdg-open", desk_path], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                                return {"status": "success", "os": "Linux", "action": "open_app", "output": f"Launched {app_name}"}
-                            except Exception as e:
-                                return {"status": "error", "os": "Linux", "action": "open_app", "output": f"Error launching {app_name}: {e}"}
+                    if not f.endswith(".desktop"):
+                        continue
+                    desk_path = os.path.join(d, f)
+                    desk_id = f[:-8]
+                    fn_clean = desk_id.lower().replace("-", "").replace("_", "")
+                    fn_last_seg = desk_id.split(".")[-1].lower().replace("-", "").replace("_", "")
+                    entry_name_clean = ""
+                    no_display = False
+                    try:
+                        with open(desk_path, "r", encoding="utf-8", errors="ignore") as df:
+                            for ln in df:
+                                l_strip = ln.strip()
+                                if l_strip.lower() == "nodisplay=true":
+                                    no_display = True
+                                    break
+                                if l_strip.startswith("Name=") and not entry_name_clean:
+                                    entry_name_clean = l_strip[5:].strip().lower().replace(" ", "").replace("-", "").replace("_", "")
+                    except Exception:
+                        pass
+                    if no_display:
+                        continue
+
+                    score = 0
+                    if clean_no_space == fn_clean or clean_no_space == fn_last_seg or (entry_name_clean and clean_no_space == entry_name_clean):
+                        score = 3
+                    elif entry_name_clean and len(clean_no_space) >= 4 and clean_no_space in entry_name_clean:
+                        score = 2
+                    elif len(clean_no_space) >= 4 and (fn_last_seg == clean_no_space or fn_clean.endswith("." + clean_no_space) or clean_no_space in fn_last_seg):
+                        score = 1
+                    if score > best_score:
+                        best_score = score
+                        best_match = (desk_path, desk_id)
+                    if best_score == 3:
+                        break
+            if best_score == 3:
+                break
+
+        if best_match:
+            desk_path, desk_id = best_match
+            try:
+                if shutil.which("gtk-launch"):
+                    subprocess.Popen(["gtk-launch", desk_id], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                elif shutil.which("gio"):
+                    subprocess.Popen(["gio", "launch", desk_path], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                else:
+                    subprocess.Popen(["xdg-open", desk_path], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return {"status": "success", "os": "Linux", "action": "open_app", "output": f"Launched {app_name}"}
+            except Exception as e:
+                return {"status": "error", "os": "Linux", "action": "open_app", "output": f"Error launching {app_name}: {e}"}
 
         if shutil.which(app_clean):
             try:
@@ -870,6 +1058,56 @@ class LinuxProtocol:
             return res.stdout.strip() or res.stderr.strip() or "Command completed successfully."
         except Exception as e:
             return f"Linux command execution failed: {str(e)}"
+
+    @classmethod
+    def find_ui_element(cls, target_text: str, app_name: str = "") -> dict | None:
+        """Fast Linux AT-SPI accessibility lookup before falling back to screenshot OCR."""
+        needle = (target_text or "").strip().lower()
+        if not needle:
+            return None
+        try:
+            import pyatspi
+            desktop = pyatspi.Registry.getDesktop(0)
+            app_low = (app_name or "").strip().lower()
+
+            def _walk(node, budget):
+                if node is None or budget[0] <= 0:
+                    return None
+                budget[0] -= 1
+                try:
+                    name = (node.name or "").strip()
+                    state = node.getState()
+                    visible = state.contains(pyatspi.STATE_VISIBLE) and state.contains(pyatspi.STATE_SHOWING)
+                    if visible and name and needle in name.lower():
+                        comp = node.queryComponent()
+                        ext = comp.getExtents(pyatspi.DESKTOP_COORDS)
+                        if ext.width > 0 and ext.height > 0:
+                            return {
+                                "cx": int(ext.x + ext.width // 2),
+                                "cy": int(ext.y + ext.height // 2),
+                                "matched_text": name,
+                                "engine": "Linux-ATSPI"
+                            }
+                except Exception:
+                    pass
+                try:
+                    for i in range(node.childCount):
+                        res = _walk(node.getChildAtIndex(i), budget)
+                        if res:
+                            return res
+                except Exception:
+                    pass
+                return None
+
+            for app_node in desktop:
+                if app_low and app_low not in (app_node.name or "").lower():
+                    continue
+                hit = _walk(app_node, [220])
+                if hit:
+                    return hit
+        except Exception:
+            pass
+        return None
 
 
 # =====================================================================
@@ -955,3 +1193,10 @@ class OSProtocols:
     @classmethod
     def execute_command(cls, command: str) -> str:
         return cls.get_handler().execute_command(command)
+
+    @classmethod
+    def find_ui_element(cls, target_text: str, app_name: str = "") -> dict | None:
+        handler = cls.get_handler()
+        if hasattr(handler, "find_ui_element"):
+            return handler.find_ui_element(target_text, app_name=app_name)
+        return None

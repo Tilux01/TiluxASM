@@ -358,6 +358,7 @@ document.addEventListener('DOMContentLoaded', () => {
                             el.dataset.completed = "true";
                             el.dataset.contentHash = contentStr;
                             let durStr = ev.duration ? ` for ${ev.duration}` : "";
+                            let label = ev.type === "think" ? `Thought${durStr}` : `Ran a command${durStr}`;
                             let rawEvContent = ev.content || "";
                             if (ev.type === "think" && /\b(?:rule|rules|instruction|prompt|guardrail|policy|cannot\s+reveal|not\s+reveal|share\s+information)\b/i.test(rawEvContent)) {
                                 rawEvContent = "Analyzed query and planned execution.";
@@ -434,7 +435,7 @@ document.addEventListener('DOMContentLoaded', () => {
         inputField.focus();
     }
 
-    async function sendText() {
+    async function sendText(isVoice = false) {
         if (isProcessingText) return;
         const text = inputField.value.trim();
         if (!text && selectedFiles.length === 0) return;
@@ -841,15 +842,20 @@ document.addEventListener('DOMContentLoaded', () => {
             document.getElementById('tts-toggle').checked = data.tts_enabled;
             document.getElementById('tts-voice').value = data.tts_voice || 'en-US-AriaNeural';
             if (document.getElementById('ai-tone')) {
-                document.getElementById('ai-tone').value = data.ai_tone || 'Sassy Gen-Z';
+                document.getElementById('ai-tone').value = data.ai_tone || 'Professional';
             }
             if (document.getElementById('sudo-pass-input')) {
                 document.getElementById('sudo-pass-input').value = data.sudo_password || '';
             }
             let speed = data.tts_speed || '+20%';
-            speed = parseInt(speed.replace('%', '').replace('+', ''));
-            document.getElementById('tts-speed').value = speed;
-            document.getElementById('speed-val-display').innerText = (speed >= 0 ? '+' : '') + speed + '%';
+            speed = parseInt(String(speed).replace('%', '').replace('+', ''), 10) || 20;
+            if (document.getElementById('tts-speed')) {
+                document.getElementById('tts-speed').value = speed;
+            }
+            const speedDisp = document.getElementById('speed-val-display');
+            if (speedDisp) {
+                speedDisp.innerText = (speed >= 0 ? '+' : '') + speed + '%';
+            }
         } catch(e) {
             
         }
@@ -857,8 +863,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
     window.saveSettings = async function(additionalData = {}) {
         const speedVal = document.getElementById('tts-speed').value;
-        let toneVal = 'Sassy Gen-Z';
-        if (document.getElementById('ai-tone')) {
+        let toneVal = 'Professional';
+        if (document.getElementById('ai-tone') && document.getElementById('ai-tone').value) {
             toneVal = document.getElementById('ai-tone').value;
         }
         let sudoPassVal = '';
@@ -900,7 +906,7 @@ document.addEventListener('DOMContentLoaded', () => {
     micBtn.addEventListener('click', startVoice);
 
     // --- SETUP WIZARD LOGIC ---
-    let selectedTone = 'Sassy Gen-Z';
+    let selectedTone = 'Professional';
 
     window.nextWizardStep = function(stepNum) {
         document.querySelectorAll('.wizard-step').forEach(el => el.classList.remove('active'));
@@ -1149,8 +1155,8 @@ window.submitAuthForm = function() {
                 });
         }
     } else {
-        // Fallback simulated authentication
-        window.hideAuthOverlay();
+        if (errText) errText.textContent = "Authentication service unavailable. Please check your connection and try again.";
+        if (errBox) errBox.style.display = 'flex';
     }
 };
 

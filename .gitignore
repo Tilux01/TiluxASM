@@ -22,6 +22,9 @@ credentials.py
 pair_token.txt
 host_id.txt
 usage_stats.json
+usage_*.json
+*.ses
+cloudflared_tilux.pid
 memory.json
 chat_sessions.json
 user_personal.json
