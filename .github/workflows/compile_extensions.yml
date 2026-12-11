@@ -237,7 +237,7 @@ jobs:
         run: |
           mkdir -p tilux_engine_dist/runtime
           curl -fsSL https://www.python.org/ftp/python/3.11.9/python-3.11.9-embed-amd64.zip -o python_embed.zip
-          unzip -q python_embed.zip -d tilux_engine_dist/runtime
+          python -m zipfile -e python_embed.zip tilux_engine_dist/runtime
           rm -f python_embed.zip
 
           # Enable site-packages, local imports, and executors in python311._pth
