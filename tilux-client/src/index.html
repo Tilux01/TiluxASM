@@ -361,7 +361,7 @@
             <header class="top-bar">
                 <div class="top-left">
                     <div class="brand-badge">
-                        <span class="brand-title">Tilux ASM V1.0</span>
+                        <span class="brand-title">Tilux ASM v1.1</span>
                     </div>
                 </div>
                 <div class="top-actions">
@@ -389,6 +389,24 @@
                     </button>
                 </div>
             </header>
+
+            <!-- Auto-Generated Plan Checklist Dialogue (drops from top-right below header when active) -->
+            <aside id="plan-dialogue" class="plan-dialogue" role="region" aria-label="Task Plan Checklist" aria-live="polite" aria-hidden="true">
+                <div class="plan-progress-track">
+                    <div id="plan-progress-fill" class="plan-progress-fill"></div>
+                </div>
+                <div class="plan-dialogue-header">
+                    <div class="plan-header-left">
+                        <i class="fa-solid fa-list-check plan-header-icon"></i>
+                        <span class="plan-header-title">Execution Plan</span>
+                        <span id="plan-count-badge" class="plan-count-badge">0/0</span>
+                    </div>
+                    <button type="button" id="plan-collapse-btn" class="plan-collapse-btn" onclick="togglePlanCollapse()" title="Minimize / Expand Plan">
+                        <i id="plan-collapse-icon" class="fa-solid fa-chevron-up"></i>
+                    </button>
+                </div>
+                <ul id="plan-steps-list" class="plan-steps-list"></ul>
+            </aside>
 
             <div class="chat-container">
                 <!-- Initial State View -->
@@ -643,26 +661,25 @@
 
                 <!-- Updates, Diagnostics & System Notices Card -->
                 <div class="settings-card"
-                    style="background: rgba(24,24,27,0.85); border: 1px solid rgba(168,85,247,0.22); border-radius: 12px; padding: 20px; margin-bottom: 24px;">
+                    style="background: rgba(24,24,27,0.8); border: 1px solid rgba(255,255,255,0.05); border-radius: 12px; padding: 20px; margin-bottom: 24px;">
                     <div style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; margin-bottom: 14px;">
-                        <h3 style="font-size: 16px; font-weight: 600; margin: 0; color: #e4e4e7; display: flex; align-items: center; gap: 8px;">
-                            <i class="fa-solid fa-bell" style="color: #a855f7;"></i> Updates &amp; System Notices
+                        <h3 style="font-size: 16px; font-weight: 500; margin: 0; color: #e4e4e7; display: flex; align-items: center; gap: 8px;">
+                            <i class="fa-solid fa-bell"></i> Updates &amp; System Notices
                             <span id="app-version-pill" class="app-version-pill">v1.1.0</span>
                         </h3>
                         <div style="display: flex; gap: 8px;">
-                            <button type="button" id="btnCheckUpdates" class="new-chat-btn" onclick="checkAppUpdates(true)"
-                                style="margin: 0; font-size: 12px; padding: 6px 12px;">
+                            <button type="button" id="btnCheckUpdates" class="settings-btn" onclick="checkAppUpdates(true)">
                                 <i class="fa-solid fa-rotate"></i> Check for Updates
                             </button>
-                            <button type="button" id="btnClearNotices" class="new-chat-btn" onclick="clearSystemNotices()"
-                                style="margin: 0; font-size: 12px; padding: 6px 12px; display: none;">
+                            <button type="button" id="btnClearNotices" class="settings-btn" onclick="clearSystemNotices()"
+                                style="display: none;">
                                 <i class="fa-solid fa-check-double"></i> Clear
                             </button>
                         </div>
                     </div>
 
                     <div class="health-status-row">
-                        <span id="health-ai-pill" class="health-chip ok"><i class="fa-solid fa-brain"></i> AI: Operational</span>
+                        <span id="health-ai-pill" class="health-chip ok"><i class="fa-solid fa-microchip"></i> AI: Operational</span>
                         <span id="health-mic-pill" class="health-chip ok"><i class="fa-solid fa-microphone"></i> Wake Word: Checking...</span>
                         <span id="health-tunnel-pill" class="health-chip"><i class="fa-solid fa-globe"></i> Remote: Checking...</span>
                     </div>

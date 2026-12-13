@@ -574,7 +574,8 @@ def get_status():
         return jsonify({"error": "Unauthorized"}), 401
     return jsonify({
         "status": getattr(brain, "current_status", "Thinking..."),
-        "events": getattr(brain, "current_events", [])
+        "events": getattr(brain, "current_events", []),
+        "plan": getattr(brain, "current_plan", [])
     })
 
 @app.route("/api/settings", methods=["GET", "POST"])
@@ -841,6 +842,7 @@ def widget_dismiss():
     brain.is_processing = False
     brain.current_status = ""
     brain.current_events = []
+    brain.clear_plan()
     WIDGET_STATE["main_text"] = ""
     WIDGET_STATE["sub_text"] = ""
     WIDGET_STATE["is_speaking"] = False
@@ -874,6 +876,7 @@ def stop_generation():
     brain.is_processing = False
     brain.current_status = ""
     brain.current_events = []
+    brain.clear_plan()
     WIDGET_STATE["main_text"] = ""
     WIDGET_STATE["sub_text"] = ""
     WIDGET_STATE["is_speaking"] = False
@@ -1734,6 +1737,7 @@ def handle_stop_remote_task(data=None):
     brain.is_processing = False
     brain.current_status = "Idle"
     brain.current_events = []
+    brain.clear_plan()
     stop_audio_process()
     if not was_processing:
         emit("agent_reply", {"reply": "Task stopped by user.", "events": []})
@@ -1867,8 +1871,13 @@ def on_brain_token_stream(text, delta, session_id=None):
     socketio.emit("agent_token", {"text": text, "delta": delta, "session_id": session_id}, room="paired_clients")
 
 
+def on_brain_plan_update(steps, session_id=None):
+    socketio.emit("agent_plan", {"steps": steps or [], "session_id": session_id}, room="paired_clients")
+
+
 brain.on_event_update = on_brain_event_update
 brain.on_token_stream = on_brain_token_stream
+brain.on_plan_update = on_brain_plan_update
 
 
 from cloud_bridge import cloud_bridge

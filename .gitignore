@@ -49,3 +49,5 @@ backend_startup.log
 Tilux_ASM_Report.*
 cloudflared*
 note
+.fiveserverrc
+tilux-mobile/.expo/

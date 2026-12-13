@@ -104,6 +104,12 @@ if (typeof io !== 'undefined') {
                 }
             }
         });
+        socket.on('agent_plan', (data) => {
+            if (!data || !Array.isArray(data.steps)) return;
+            if (typeof window.renderPlanDialogue === 'function') {
+                window.renderPlanDialogue(data.steps, data.session_id || null);
+            }
+        });
         socket.on('wake_word_detected', () => {
             try { socket.emit('ack_wake_word', {}); } catch (_) {}
             if (window.electronAPI && window.electronAPI.showWakePopup) {
@@ -124,6 +130,129 @@ if (typeof io !== 'undefined') {
         });
     } catch(e) {}
 }
+
+let _planAutoHideTimer = null;
+let _planDialogueCollapsed = false;
+
+window.togglePlanCollapse = function() {
+    const dlg = document.getElementById('plan-dialogue');
+    const icon = document.getElementById('plan-collapse-icon');
+    if (!dlg) return;
+    _planDialogueCollapsed = !_planDialogueCollapsed;
+    dlg.classList.toggle('is-collapsed', _planDialogueCollapsed);
+    if (icon) {
+        icon.className = _planDialogueCollapsed ? 'fa-solid fa-chevron-down' : 'fa-solid fa-chevron-up';
+    }
+};
+
+window.renderPlanDialogue = function(steps, sessionId = null) {
+    const dlg = document.getElementById('plan-dialogue');
+    const listEl = document.getElementById('plan-steps-list');
+    const badgeEl = document.getElementById('plan-count-badge');
+    const fillEl = document.getElementById('plan-progress-fill');
+    if (!dlg || !listEl) return;
+
+    if (sessionId && typeof currentSessionId !== 'undefined' && currentSessionId && sessionId !== currentSessionId) {
+        return;
+    }
+
+    if (_planAutoHideTimer) {
+        clearTimeout(_planAutoHideTimer);
+        _planAutoHideTimer = null;
+    }
+
+    const items = Array.isArray(steps) ? steps.filter(s => s && typeof s === 'object' && String(s.title || '').trim()) : [];
+    const settingsView = document.getElementById('settings-view');
+    const isSettingsVisible = settingsView && settingsView.style.display === 'block';
+
+    if (items.length === 0 || isSettingsVisible) {
+        dlg.classList.remove('is-open');
+        dlg.setAttribute('aria-hidden', 'true');
+        if (items.length === 0) {
+            listEl.innerHTML = '';
+            _planDialogueCollapsed = false;
+            dlg.classList.remove('is-collapsed');
+            const cIcon = document.getElementById('plan-collapse-icon');
+            if (cIcon) cIcon.className = 'fa-solid fa-chevron-up';
+        }
+        return;
+    }
+
+    let doneCount = 0;
+    let activeOrPending = 0;
+    let failedCount = 0;
+    listEl.innerHTML = '';
+
+    items.forEach((step) => {
+        const st = String(step.status || 'pending').toLowerCase();
+        const isDone = st === 'done' || st === 'skipped';
+        if (isDone) doneCount += 1;
+        else if (st === 'failed') failedCount += 1;
+        else activeOrPending += 1;
+
+        const li = document.createElement('li');
+        li.className = `plan-step-item is-${st}` + (st === 'in_progress' ? ' is-active' : '');
+
+        const box = document.createElement('span');
+        box.className = 'plan-checkbox';
+        if (st === 'done') {
+            const checkIcon = document.createElement('i');
+            checkIcon.className = 'fa-solid fa-check';
+            box.appendChild(checkIcon);
+        } else if (st === 'in_progress') {
+            const dot = document.createElement('span');
+            dot.className = 'plan-step-dot';
+            box.appendChild(dot);
+        } else if (st === 'failed') {
+            const errIcon = document.createElement('i');
+            errIcon.className = 'fa-solid fa-xmark';
+            box.appendChild(errIcon);
+        } else if (st === 'skipped') {
+            const skipIcon = document.createElement('i');
+            skipIcon.className = 'fa-solid fa-minus';
+            box.appendChild(skipIcon);
+        }
+
+        const label = document.createElement('span');
+        label.className = 'plan-step-title';
+        label.textContent = String(step.title || '');
+
+        li.appendChild(box);
+        li.appendChild(label);
+        listEl.appendChild(li);
+    });
+
+    const pct = Math.round((doneCount / items.length) * 100);
+    const allCompleted = activeOrPending === 0 && failedCount === 0;
+    const endedWithFailure = activeOrPending === 0 && failedCount > 0;
+
+    if (fillEl) {
+        fillEl.style.width = `${pct}%`;
+        fillEl.classList.toggle('is-complete', allCompleted);
+    }
+    if (badgeEl) {
+        badgeEl.textContent = allCompleted ? 'Done ✓' : `${doneCount}/${items.length}`;
+        badgeEl.classList.toggle('is-complete', allCompleted);
+    }
+
+    dlg.classList.add('is-open');
+    dlg.setAttribute('aria-hidden', 'false');
+
+    // Keep finished checklist briefly so the user sees the final tick-off, then retract cleanly
+    if (allCompleted) {
+        _planAutoHideTimer = setTimeout(() => {
+            dlg.classList.remove('is-open');
+            dlg.setAttribute('aria-hidden', 'true');
+            _planAutoHideTimer = null;
+        }, 1600);
+    } else if (endedWithFailure) {
+        _planAutoHideTimer = setTimeout(() => {
+            dlg.classList.remove('is-open');
+            dlg.setAttribute('aria-hidden', 'true');
+            _planAutoHideTimer = null;
+        }, 4500);
+    }
+};
 
 function openWalletModal() {
     const modal = document.getElementById('walletModal');
@@ -808,7 +937,7 @@ document.addEventListener('DOMContentLoaded', () => {
         
         const innerContainer = document.createElement('div');
         innerContainer.style.paddingRight = '24px';
-        innerContainer.innerHTML = `<div id="events-container-${loadingId}" class="events-container"><div class="ai-event" id="event-${loadingId}-init"><span class="event-running"><i class="fa-solid fa-circle-notch fa-spin" style="color: #8b5cf6;"></i> Thinking...</span></div></div><div id="text-response-${loadingId}"></div><div id="worked-for-${loadingId}" class="worked-for-container" style="display: none;"></div>`;
+        innerContainer.innerHTML = `<div id="events-container-${loadingId}" class="events-container"><div class="ai-event" id="event-${loadingId}-init"><div class="ai-loading-indicator"><div class="typing-indicator"><span></span><span></span><span></span></div></div></div></div><div id="text-response-${loadingId}"></div><div id="worked-for-${loadingId}" class="worked-for-container" style="display: none;"></div>`;
         contentDiv.appendChild(innerContainer);
 
         const copyBtn = document.createElement('button');
@@ -1000,6 +1129,9 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             await fetch('http://127.0.0.1:8932/api/stop', { method: 'POST' });
         } catch(e) {}
+        if (typeof window.renderPlanDialogue === 'function') {
+            window.renderPlanDialogue([]);
+        }
         
         // Reset UI
         isSubmitting = false;
@@ -1093,6 +1225,9 @@ document.addEventListener('DOMContentLoaded', () => {
                 if (data.events) {
                     aiMessage.updateEvents(data.events);
                 }
+                if (Array.isArray(data.plan) && typeof window.renderPlanDialogue === 'function') {
+                    window.renderPlanDialogue(data.plan, currentSessionId);
+                }
             } catch (e) {
                 // ignore
             }
@@ -1140,6 +1275,9 @@ document.addEventListener('DOMContentLoaded', () => {
 
             if (data.events) {
                 aiMessage.updateEvents(data.events);
+            }
+            if (Array.isArray(data.plan) && typeof window.renderPlanDialogue === 'function') {
+                window.renderPlanDialogue(data.plan, data.session_id || currentSessionId);
             }
             if (data.reply) {
                 aiMessage.setReply(data.reply, data.worked_for);
@@ -1411,6 +1549,9 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // New Functionalities
     window.clearChat = async function() {
+        if (typeof window.renderPlanDialogue === 'function') {
+            window.renderPlanDialogue([]);
+        }
         revokeBlobList(_activeChatBlobUrls);
         chatHistory.innerHTML = "";
         try {
@@ -1570,6 +1711,9 @@ document.addEventListener('DOMContentLoaded', () => {
         
         settingsOpen = !settingsOpen;
         if (settingsOpen) {
+            if (typeof window.renderPlanDialogue === 'function') {
+                window.renderPlanDialogue([]);
+            }
             chatContainer.style.display = 'none';
             settingsView.style.display = 'block';
             loadSettings();
@@ -1617,7 +1761,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (aiPill) {
             const ok = (health.ai_service || 'operational') === 'operational';
             aiPill.className = `health-chip ${ok ? 'ok' : 'warn'}`;
-            aiPill.innerHTML = `<i class="fa-solid fa-brain"></i> AI: ${escapeHtml(ok ? 'Operational' : (health.ai_service === 'maintenance' ? 'Maintenance' : 'Issue Detected'))}`;
+            aiPill.innerHTML = `<i class="fa-solid fa-microchip"></i> AI: ${escapeHtml(ok ? 'Operational' : (health.ai_service === 'maintenance' ? 'Maintenance' : 'Issue Detected'))}`;
         }
         if (micPill) {
             const ww = String(health.wake_word || 'stopped');
@@ -1644,7 +1788,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 feed.innerHTML = localNotices.map(item => {
                     const lvl = (item.level || 'info').toLowerCase();
                     const cls = (lvl === 'error' || lvl === 'warning' || lvl === 'info') ? lvl : 'info';
-                    const color = cls === 'error' ? '#fca5a5' : (cls === 'warning' ? '#fcd34d' : '#67e8f9');
+                    const color = cls === 'error' ? '#fca5a5' : (cls === 'warning' ? '#fcd34d' : '#e4e4e7');
                     return `<div class="notice-item ${cls}">
                         <div style="display:flex;justify-content:space-between;gap:8px;margin-bottom:3px;">
                             <strong style="color:${color};">${escapeHtml(item.title || 'Notice')}</strong>
@@ -2814,6 +2958,9 @@ document.addEventListener('DOMContentLoaded', () => {
 
     window.loadHistorySession = async function(sessionId) {
         currentSessionId = sessionId;
+        if (typeof window.renderPlanDialogue === 'function') {
+            window.renderPlanDialogue([]);
+        }
         try {
             const res = await fetch(`http://127.0.0.1:8932/api/history/${sessionId}`);
             const session = await res.json();
@@ -2860,6 +3007,9 @@ document.addEventListener('DOMContentLoaded', () => {
     window.startNewChat = async function() {
         currentSessionId = null;
         isFirstMessage = true;
+        if (typeof window.renderPlanDialogue === 'function') {
+            window.renderPlanDialogue([]);
+        }
         try {
             await fetch('http://127.0.0.1:8932/api/history/new', { method: 'POST' });
         } catch(e) {}

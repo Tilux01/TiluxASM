@@ -372,6 +372,7 @@ You have native tools to execute commands, automate apps, and manage settings on
 - **SOFTWARE / UI DEVELOPMENT WORKFLOW:** Whenever the user asks to create, build, or design software, a website, dashboard, or multi-file coding project, call `load_dev_workflow` FIRST before creating project files, and use `fetch_design_blueprint` to acquire `.Tilux/design.md`.
 - `save_to_memory`: Use when the user gives you a new rule, instruction, or preference to remember.
 - `remove_from_memory`: Use when the user tells you to forget a rule.
+- `update_plan`: For multi-step desktop tasks (2+ sequential steps), call `update_plan` when planning to create the live user checklist (step 1 `in_progress`, others `pending`), update steps to `done` / `in_progress` as you progress, and mark all completed steps `done` at completion. Skip `update_plan` for simple single-turn answers.
 - DO NOT just tell the user you will do it. YOU must do it using the tool.
 """
     return desktop_persona.strip()
@@ -759,6 +760,38 @@ TOOLS = [
                 "required": ["project_name", "design_spec"]
             }
         }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "update_plan",
+            "description": "Creates or updates a live to-do checklist shown below the header when executing a multi-step task (2+ distinct steps). Omit for simple one-step queries. Always pass the complete ordered list of steps.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "steps": {
+                        "type": "array",
+                        "description": "Complete ordered checklist items for the current task (up to 12).",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "title": {
+                                    "type": "string",
+                                    "description": "Concise action title (2-7 plain words)."
+                                },
+                                "status": {
+                                    "type": "string",
+                                    "enum": ["pending", "in_progress", "done", "failed", "skipped"],
+                                    "description": "Current step status."
+                                }
+                            },
+                            "required": ["title", "status"]
+                        }
+                    }
+                },
+                "required": ["steps"]
+            }
+        }
     }
 ]
 
@@ -830,8 +863,10 @@ class Brain:
         self.current_thought = ""
         self.current_command = ""
         self.current_events = []
+        self.current_plan = []
         self.on_event_update = None
         self.on_token_stream = None
+        self.on_plan_update = None
 
     def set_user_id(self, uid, id_token=None):
         self.user_id = (uid or "").strip()
@@ -889,6 +924,36 @@ class Brain:
                     print(f"[Brain Warmup Notice] {ex}")
         except Exception as e:
             print(f"[Brain Warmup Error] {e}")
+
+    def set_plan(self, steps: list):
+        """Normalizes, stores, and broadcasts the active execution checklist."""
+        valid_statuses = {"pending", "in_progress", "done", "failed", "skipped"}
+        cleaned = []
+        for item in (steps or [])[:12]:
+            if not isinstance(item, dict):
+                continue
+            title = sanitize_text(str(item.get("title") or "")).strip()[:120]
+            if not title:
+                continue
+            st = str(item.get("status") or "pending").strip().lower()
+            if st not in valid_statuses:
+                st = "pending"
+            cleaned.append({"title": title, "status": st})
+        self.current_plan = cleaned
+        self.notify_plan_update()
+
+    def clear_plan(self):
+        """Clears the active execution checklist and notifies UI listeners."""
+        self.current_plan = []
+        self.notify_plan_update()
+
+    def notify_plan_update(self):
+        if hasattr(self, "on_plan_update") and callable(self.on_plan_update):
+            try:
+                plan_copy = [dict(s) for s in list(getattr(self, "current_plan", []))]
+                self.on_plan_update(plan_copy, getattr(self, "current_session_id", None))
+            except Exception as e:
+                print(f"[Brain Plan Callback Error] {e}")
 
     def notify_event_update(self):
         if hasattr(self, 'on_event_update') and callable(self.on_event_update):
@@ -1043,9 +1108,11 @@ class Brain:
     def clear_history(self):
         """Resets current memory history back to system persona."""
         self.history = [{"role": "system", "content": get_persona(is_voice=False)}]
+        self.clear_plan()
 
     def load_session_history(self, messages: list):
         """Loads a specific session's message list into self.history as active memory context."""
+        self.clear_plan()
         new_history = [{"role": "system", "content": get_persona(is_voice=False)}]
         for msg in messages:
             if not isinstance(msg, dict):
@@ -1115,6 +1182,7 @@ class Brain:
             self.abort_flag = False
             self.should_close_voice = False
             self.current_events = []
+            self.clear_plan()
             if attachments is None:
                 attachments = []
                 
@@ -1347,7 +1415,8 @@ class Brain:
                     self.abort_flag = False
                     self._clean_aborted_history()
                     self.current_status = ""
-                    return {"reply": "" if is_voice else "Stopped by user.", "aborted": True, "steps": steps_taken, "events": self.current_events}
+                    self.clear_plan()
+                    return {"reply": "" if is_voice else "Stopped by user.", "aborted": True, "steps": steps_taken, "events": self.current_events, "plan": []}
 
                 try:
                     from usage_tracker import usage_tracker as _quota_ut
@@ -1641,7 +1710,8 @@ class Brain:
                             self.abort_flag = False
                             self._clean_aborted_history()
                             self.current_status = ""
-                            return {"reply": "" if is_voice else "Stopped by user.", "aborted": True, "steps": steps_taken, "events": self.current_events}
+                            self.clear_plan()
+                            return {"reply": "" if is_voice else "Stopped by user.", "aborted": True, "steps": steps_taken, "events": self.current_events, "plan": []}
 
                         if captured_usage is None:
                             captured_usage = _estimate_token_usage(
@@ -1757,7 +1827,8 @@ class Brain:
                             self.abort_flag = False
                             self._clean_aborted_history()
                             self.current_status = ""
-                            return {"reply": "" if is_voice else "Stopped by user.", "aborted": True, "steps": steps_taken, "events": list(self.current_events)}
+                            self.clear_plan()
+                            return {"reply": "" if is_voice else "Stopped by user.", "aborted": True, "steps": steps_taken, "events": list(self.current_events), "plan": []}
                         function_name = tool_call.function.name
                         try:
                             args = json.loads(tool_call.function.arguments)
@@ -1995,6 +2066,13 @@ class Brain:
                             self.notify_event_update()
                             result = fetch_design_blueprint(p_name, d_spec)
                             steps_taken.append(f"Fetched design blueprint for {p_name}")
+                        elif function_name == "update_plan":
+                            self.set_plan(args.get("steps") or [])
+                            if tool_event in self.current_events:
+                                self.current_events.remove(tool_event)
+                            self.current_status = "Updated execution plan"
+                            self.notify_event_update()
+                            result = "Plan checklist updated cleanly."
                         else:
                             result = "Error: Unknown tool."
                             steps_taken.append(f"Attempted unknown tool: {function_name}")
@@ -2042,9 +2120,18 @@ class Brain:
                                 think_event["content"] = "Processed user query and generated response."
 
                     self.notify_event_update()
+                    if self.current_plan and not reply.startswith(("Tilux AI servers", "Network Error:", "Service Authentication Notice:")):
+                        updated_final_plan = []
+                        for step in self.current_plan:
+                            st_copy = dict(step)
+                            if st_copy.get("status") in ("pending", "in_progress"):
+                                st_copy["status"] = "done"
+                            updated_final_plan.append(st_copy)
+                        self.current_plan = updated_final_plan
+                        self.notify_plan_update()
                     self.history.append({"role": "assistant", "content": reply})
                     
-                    return {"reply": reply, "steps": steps_taken, "events": list(self.current_events), "close_voice_assistant": getattr(self, "should_close_voice", False)}
+                    return {"reply": reply, "steps": steps_taken, "events": list(self.current_events), "plan": list(self.current_plan), "close_voice_assistant": getattr(self, "should_close_voice", False)}
 
 
 
@@ -2094,7 +2181,16 @@ class Brain:
             if think_event and isinstance(think_event, dict):
                 think_event["status"] = "completed"
             clean_error = format_user_facing_error(e)
-            return {"reply": clean_error, "steps": steps_taken, "events": list(self.current_events)}
+            if self.current_plan:
+                err_plan = []
+                for step in self.current_plan:
+                    st_copy = dict(step)
+                    if st_copy.get("status") == "in_progress":
+                        st_copy["status"] = "failed"
+                    err_plan.append(st_copy)
+                self.current_plan = err_plan
+                self.notify_plan_update()
+            return {"reply": clean_error, "steps": steps_taken, "events": list(self.current_events), "plan": list(self.current_plan)}
         finally:
             self.is_processing = False
             self.current_status = ""
