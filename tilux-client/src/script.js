@@ -133,6 +133,48 @@ if (typeof io !== 'undefined') {
 
 let _planAutoHideTimer = null;
 let _planDialogueCollapsed = false;
+let _planShowAllSteps = false;
+let _lastPlanSteps = [];
+let _lastPlanSessionId = null;
+
+function _planStepColor(status) {
+    switch (status) {
+        case 'done': return '#8b5cf6';
+        case 'in_progress': return '#d8ba7a';
+        case 'failed': return '#ef4444';
+        case 'skipped': return '#64748b';
+        default: return 'rgba(216, 186, 122, 0.38)';
+    }
+}
+
+function _planSegmentBackground(fromStatus, toStatus) {
+    const c1 = _planStepColor(fromStatus);
+    const c2 = _planStepColor(toStatus);
+    if (c1 === c2) return c1;
+    return `linear-gradient(180deg, ${c1} 0%, ${c2} 100%)`;
+}
+
+function _planStepMeta(status) {
+    switch (status) {
+        case 'done':
+            return { icon: 'fa-solid fa-circle-check', text: 'Completed', cls: 'is-done' };
+        case 'in_progress':
+            return { icon: 'fa-solid fa-bolt', text: 'In progress', cls: 'is-active' };
+        case 'failed':
+            return { icon: 'fa-solid fa-circle-exclamation', text: 'Needs attention', cls: 'is-failed' };
+        case 'skipped':
+            return { icon: 'fa-solid fa-forward-step', text: 'Skipped', cls: 'is-skipped' };
+        default:
+            return { icon: 'fa-regular fa-clock', text: 'Pending', cls: 'is-pending' };
+    }
+}
+
+window.togglePlanShowAll = function() {
+    _planShowAllSteps = !_planShowAllSteps;
+    if (_lastPlanSteps.length > 0) {
+        window.renderPlanDialogue(_lastPlanSteps, _lastPlanSessionId);
+    }
+};
 
 window.togglePlanCollapse = function() {
     const dlg = document.getElementById('plan-dialogue');
@@ -147,7 +189,9 @@ window.togglePlanCollapse = function() {
 
 window.renderPlanDialogue = function(steps, sessionId = null) {
     const dlg = document.getElementById('plan-dialogue');
+    const stepperEl = document.getElementById('plan-stepper-row');
     const listEl = document.getElementById('plan-steps-list');
+    const footerBtn = document.getElementById('plan-footer-btn');
     const badgeEl = document.getElementById('plan-count-badge');
     const fillEl = document.getElementById('plan-progress-fill');
     if (!dlg || !listEl) return;
@@ -169,7 +213,12 @@ window.renderPlanDialogue = function(steps, sessionId = null) {
         dlg.classList.remove('is-open');
         dlg.setAttribute('aria-hidden', 'true');
         if (items.length === 0) {
+            _lastPlanSteps = [];
+            _lastPlanSessionId = null;
+            _planShowAllSteps = false;
             listEl.innerHTML = '';
+            if (stepperEl) stepperEl.innerHTML = '';
+            if (footerBtn) footerBtn.classList.add('hidden');
             _planDialogueCollapsed = false;
             dlg.classList.remove('is-collapsed');
             const cIcon = document.getElementById('plan-collapse-icon');
@@ -178,51 +227,162 @@ window.renderPlanDialogue = function(steps, sessionId = null) {
         return;
     }
 
+    _lastPlanSteps = items;
+    _lastPlanSessionId = sessionId;
+
     let doneCount = 0;
     let activeOrPending = 0;
     let failedCount = 0;
-    listEl.innerHTML = '';
+    let activeIdx = -1;
+    let firstPendingIdx = -1;
+    let firstFailedIdx = -1;
 
-    items.forEach((step) => {
+    const normalized = items.map((step, idx) => {
         const st = String(step.status || 'pending').toLowerCase();
         const isDone = st === 'done' || st === 'skipped';
         if (isDone) doneCount += 1;
-        else if (st === 'failed') failedCount += 1;
-        else activeOrPending += 1;
+        else if (st === 'failed') {
+            failedCount += 1;
+            if (firstFailedIdx === -1) firstFailedIdx = idx;
+        } else {
+            activeOrPending += 1;
+            if (st === 'in_progress' && activeIdx === -1) activeIdx = idx;
+            if (st === 'pending' && firstPendingIdx === -1) firstPendingIdx = idx;
+        }
+        return { title: String(step.title || ''), detail: step.detail ? String(step.detail) : '', status: st, index: idx };
+    });
 
+    const focusIdx = activeIdx !== -1
+        ? activeIdx
+        : (firstFailedIdx !== -1 ? firstFailedIdx : (firstPendingIdx !== -1 ? firstPendingIdx : normalized.length - 1));
+
+    // Render top horizontal pill stepper (max 6 pills centered on active step)
+    if (stepperEl) {
+        stepperEl.innerHTML = '';
+        const maxPills = 6;
+        let pillStart = 0;
+        let pillEnd = normalized.length;
+        if (normalized.length > maxPills) {
+            pillStart = Math.max(0, Math.min(normalized.length - maxPills, focusIdx - 2));
+            pillEnd = pillStart + maxPills;
+        }
+
+        for (let i = pillStart; i < pillEnd; i++) {
+            const st = normalized[i].status;
+            const isFocus = i === focusIdx && (st === 'in_progress' || st === 'failed' || (activeIdx === -1 && firstPendingIdx === i));
+            const pill = document.createElement('span');
+            pill.className = `plan-pill is-${st}` + (isFocus ? ' is-current' : '');
+
+            if (isFocus) {
+                pill.textContent = `STEP ${i + 1}`;
+            } else if (st === 'done') {
+                const ic = document.createElement('i');
+                ic.className = 'fa-solid fa-check';
+                pill.appendChild(ic);
+            } else if (st === 'failed') {
+                const ic = document.createElement('i');
+                ic.className = 'fa-solid fa-xmark';
+                pill.appendChild(ic);
+            } else if (st === 'skipped') {
+                const ic = document.createElement('i');
+                ic.className = 'fa-solid fa-minus';
+                pill.appendChild(ic);
+            } else {
+                pill.textContent = String(i + 1);
+            }
+            stepperEl.appendChild(pill);
+        }
+    }
+
+    // Window vertical timeline to 5 steps by default (matching "+N additional steps")
+    const maxVisible = 5;
+    let visible = normalized;
+    if (!_planShowAllSteps && normalized.length > maxVisible) {
+        const winStart = Math.max(0, Math.min(normalized.length - maxVisible, focusIdx - 3));
+        visible = normalized.slice(winStart, winStart + maxVisible);
+    }
+
+    listEl.innerHTML = '';
+    visible.forEach((step, idx) => {
+        const st = step.status;
         const li = document.createElement('li');
-        li.className = `plan-step-item is-${st}` + (st === 'in_progress' ? ' is-active' : '');
+        li.className = `plan-step-item is-${st}`
+            + (st === 'in_progress' ? ' is-active' : '')
+            + (idx === 0 ? ' is-first' : '')
+            + (idx === visible.length - 1 ? ' is-last' : '');
 
-        const box = document.createElement('span');
-        box.className = 'plan-checkbox';
+        if (idx > 0) {
+            li.style.setProperty('--rail-top', _planSegmentBackground(visible[idx - 1].status, st));
+        }
+        if (idx < visible.length - 1) {
+            li.style.setProperty('--rail-bot', _planSegmentBackground(st, visible[idx + 1].status));
+        }
+
+        const rail = document.createElement('div');
+        rail.className = 'plan-step-rail';
+
+        const node = document.createElement('span');
+        node.className = 'plan-node';
         if (st === 'done') {
             const checkIcon = document.createElement('i');
             checkIcon.className = 'fa-solid fa-check';
-            box.appendChild(checkIcon);
-        } else if (st === 'in_progress') {
-            const dot = document.createElement('span');
-            dot.className = 'plan-step-dot';
-            box.appendChild(dot);
+            node.appendChild(checkIcon);
         } else if (st === 'failed') {
             const errIcon = document.createElement('i');
             errIcon.className = 'fa-solid fa-xmark';
-            box.appendChild(errIcon);
+            node.appendChild(errIcon);
         } else if (st === 'skipped') {
             const skipIcon = document.createElement('i');
             skipIcon.className = 'fa-solid fa-minus';
-            box.appendChild(skipIcon);
+            node.appendChild(skipIcon);
         }
+        rail.appendChild(node);
 
-        const label = document.createElement('span');
+        const body = document.createElement('div');
+        body.className = 'plan-step-body';
+
+        const label = document.createElement('div');
         label.className = 'plan-step-title';
-        label.textContent = String(step.title || '');
+        label.textContent = step.title;
+        body.appendChild(label);
 
-        li.appendChild(box);
-        li.appendChild(label);
+        const metaInfo = _planStepMeta(st);
+        const meta = document.createElement('div');
+        meta.className = `plan-step-meta ${metaInfo.cls}`;
+        const metaIcon = document.createElement('i');
+        metaIcon.className = metaInfo.icon;
+        const metaText = document.createElement('span');
+        metaText.textContent = step.detail || metaInfo.text;
+        meta.appendChild(metaIcon);
+        meta.appendChild(metaText);
+        body.appendChild(meta);
+
+        const chevron = document.createElement('i');
+        chevron.className = 'fa-solid fa-chevron-right plan-step-chevron';
+
+        li.appendChild(rail);
+        li.appendChild(body);
+        li.appendChild(chevron);
+        if (normalized.length > maxVisible) {
+            li.onclick = window.togglePlanShowAll;
+        }
         listEl.appendChild(li);
     });
 
-    const pct = Math.round((doneCount / items.length) * 100);
+    if (footerBtn) {
+        const remaining = normalized.length - visible.length;
+        if (normalized.length > maxVisible) {
+            footerBtn.classList.remove('hidden');
+            footerBtn.textContent = _planShowAllSteps
+                ? 'Show fewer steps'
+                : `+${remaining} additional step${remaining === 1 ? '' : 's'}`;
+        } else {
+            footerBtn.classList.add('hidden');
+            footerBtn.textContent = '';
+        }
+    }
+
+    const pct = Math.round((doneCount / normalized.length) * 100);
     const allCompleted = activeOrPending === 0 && failedCount === 0;
     const endedWithFailure = activeOrPending === 0 && failedCount > 0;
 
@@ -231,7 +391,7 @@ window.renderPlanDialogue = function(steps, sessionId = null) {
         fillEl.classList.toggle('is-complete', allCompleted);
     }
     if (badgeEl) {
-        badgeEl.textContent = allCompleted ? 'Done ✓' : `${doneCount}/${items.length}`;
+        badgeEl.textContent = allCompleted ? 'Done ✓' : `${doneCount}/${normalized.length}`;
         badgeEl.classList.toggle('is-complete', allCompleted);
     }
 
@@ -1010,19 +1170,24 @@ document.addEventListener('DOMContentLoaded', () => {
                     const eventClass = isThink ? "ai-steps-details thought-event" : "ai-steps-details command-event";
 
                     if (ev.status === "running") {
-                        const contentStr = String(ev.content || '');
+                        const rawContentStr = String(ev.content || '');
+                        const kidsCount = Array.isArray(ev.children) ? ev.children.length : 0;
+                        const contentStr = rawContentStr + (kidsCount ? `|k${kidsCount}` : '');
                         if (el.dataset.status !== "running" || el.dataset.contentHash !== contentStr) {
                             el.dataset.status = "running";
                             el.dataset.contentHash = contentStr;
-                            let label = isThink ? "Thinking..." : "Running a command...";
-                            if (contentStr) {
-                                let rawRun = contentStr;
+                            const isSubagent = !isThink && /delegate_codebase_scan|review_and_verify/.test(rawContentStr);
+                            if (isSubagent) el.dataset.subagent = "true";
+                            let label = isThink ? "Thinking..." : (isSubagent ? "Subagent exploring the codebase..." : "Running a command...");
+                            if (rawContentStr || kidsCount) {
+                                let rawRun = rawContentStr;
                                 if (isThink && /\b(?:rule|rules|instruction|prompt|guardrail|policy|cannot\s+reveal|not\s+reveal|share\s+information)\b/i.test(rawRun)) {
                                     rawRun = "Analyzing request and planning execution...";
                                 }
                                 let content = formatMarkdownAndProxyImages(rawRun);
                                 const shouldOpenRunning = isThink || isOpen;
-                                el.innerHTML = `<details class="${eventClass}"${shouldOpenRunning ? ' open' : ''}><summary class="ai-steps-summary"><i class="fa-solid fa-circle-notch fa-spin" style="color: #8b5cf6;"></i> ${label}</summary><div class="ai-step"><i class="fa-solid fa-code-commit" style="margin-top: 4px;"></i> <div class="ai-step-content">${content}</div></div></details>`;
+                                const stepHtml = content ? `<div class="ai-step"><i class="fa-solid fa-code-commit" style="margin-top: 4px;"></i> <div class="ai-step-content">${content}</div></div>` : '';
+                                el.innerHTML = `<details class="${eventClass}"${shouldOpenRunning ? ' open' : ''}><summary class="ai-steps-summary"><i class="fa-solid fa-circle-notch fa-spin" style="color: #8b5cf6;"></i> ${label}</summary>${stepHtml}</details>`;
                             } else {
                                 el.innerHTML = `<span class="event-running"><i class="fa-solid fa-circle-notch fa-spin"></i> ${label}</span>`;
                             }
@@ -1034,7 +1199,9 @@ document.addEventListener('DOMContentLoaded', () => {
                             el.dataset.completed = "true";
                             el.dataset.contentHash = contentStr;
                             let durStr = ev.duration ? ` for ${ev.duration}` : "";
-                            let label = isThink ? `Thought${durStr}` : `Ran a command${durStr}`;
+                            const isSubagent = !isThink && /delegate_codebase_scan|review_and_verify/.test(contentStr);
+                            if (isSubagent) el.dataset.subagent = "true";
+                            let label = isThink ? `Thought${durStr}` : (isSubagent ? `Subagent explored the codebase${durStr}` : `Ran a command${durStr}`);
                             let defaultFallback = isThink ? "Analyzed query and planned execution." : "Command completed successfully.";
                             let rawContent = ev.content || "";
                             if (isThink && /\b(?:rule|rules|instruction|prompt|guardrail|policy|cannot\s+reveal|not\s+reveal|share\s+information)\b/i.test(rawContent)) {
@@ -1043,7 +1210,31 @@ document.addEventListener('DOMContentLoaded', () => {
                             let content = rawContent ? formatMarkdownAndProxyImages(rawContent) : defaultFallback;
                             // ONLY thought blocks auto show / open on PC! Command blocks remain collapsed by default unless toggled open.
                             const shouldStayOpen = isThink ? true : isOpen;
-                            el.innerHTML = `<details class="${eventClass}"${shouldStayOpen ? ' open' : ''}><summary class="ai-steps-summary"><i class="fa-solid fa-chevron-right arrow-icon"></i> ${label}</summary><div class="ai-step"><i class="fa-solid fa-code-commit" style="margin-top: 4px;"></i> <div class="ai-step-content">${content}</div></div></details>`;
+                            el.innerHTML = `<details class="${eventClass}"${shouldStayOpen ? ' open' : ''}><summary class="ai-steps-summary"><i class="fa-solid fa-chevron-right arrow-icon"></i> ${label}</summary><div class="ai-step"><i class="fa-solid ${isSubagent ? 'fa-magnifying-glass' : 'fa-code-commit'}" style="margin-top: 4px;"></i> <div class="ai-step-content">${content}</div></div></details>`;
+                            didUpdate = true;
+                        }
+                    }
+
+                    // Nested subagent activity log (rides on ev.children, survives completion re-render)
+                    if (Array.isArray(ev.children) && ev.children.length) {
+                        let sub = el.querySelector('.ev-sublog');
+                        const lastKid = ev.children[ev.children.length - 1] || {};
+                        const subStamp = `${ev.children.length}|${String(lastKid.content || '')}`;
+                        if (!sub || el.dataset.subStamp !== subStamp) {
+                            el.dataset.subStamp = subStamp;
+                            if (!sub) {
+                                sub = document.createElement('div'); sub.className = 'ev-sublog';
+                                const dHost = el.querySelector('details');
+                                if (dHost) dHost.appendChild(sub); else el.appendChild(sub);
+                            }
+                            const _esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, m => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[m]));
+                            sub.innerHTML = ev.children.map(c => `<div class="ev-subline"><i class="fa-solid fa-angle-right"></i><span>${_esc(c.content)}</span></div>`).join('');
+                            const sumEl = el.querySelector('details > summary');
+                            if (sumEl) {
+                                let cnt = sumEl.querySelector('.ev-subcount');
+                                if (!cnt) { cnt = document.createElement('span'); cnt.className = 'ev-subcount'; sumEl.appendChild(cnt); }
+                                cnt.textContent = ` ${ev.children.length} ${ev.children.length === 1 ? 'step' : 'steps'}`;
+                            }
                             didUpdate = true;
                         }
                     }
@@ -1059,8 +1250,28 @@ document.addEventListener('DOMContentLoaded', () => {
                 if (container) {
                     // Hide intermediate thinking and command steps once final response is given
                     if (text && text.trim()) {
-                        container.innerHTML = '';
-                        container.style.display = 'none';
+                        // Keep only the subagent exploration step so the codebase scan stays inspectable
+                        const keep = Array.from(container.children).filter(c => c.dataset && c.dataset.subagent === "true");
+                        if (keep.length) {
+                            Array.from(container.children).forEach(c => { if (!keep.includes(c)) c.remove(); });
+                            keep.forEach(c => {
+                                c.style.display = '';
+                                const stepCount = c.querySelectorAll('.ev-subline').length;
+                                c.querySelectorAll('details').forEach(d => {
+                                    const sum = d.querySelector('summary');
+                                    if (sum && sum.querySelector('.fa-circle-notch')) {
+                                        const baseTxt = (sum.textContent || '').replace(/\s*\d+\s*steps?\s*$/i, '').replace(/\.\.\.\s*$/, '').trim() || 'Subagent explored the codebase';
+                                        sum.innerHTML = `<i class="fa-solid fa-chevron-right arrow-icon"></i> ${baseTxt}${stepCount ? ` · ${stepCount} step${stepCount > 1 ? 's' : ''}` : ''}`;
+                                    }
+                                    d.open = false;
+                                });
+                                c.dataset.finalized = "true";
+                            });
+                            container.style.display = '';
+                        } else {
+                            container.innerHTML = '';
+                            container.style.display = 'none';
+                        }
                     } else {
                         const runningEls = container.querySelectorAll('.event-running');
                         runningEls.forEach(el => {
@@ -1169,11 +1380,17 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!text && selectedFiles.length === 0) return;
 
         // Synchronously lock and clear input immediately before any async awaits
+        if (text && typeof window.recordPromptHistory === 'function') {
+            window.recordPromptHistory(text);
+        }
         isSubmitting = true;
         isProcessingText = true;
         if (overrideText === null) {
             inputField.value = '';
             inputField.style.height = 'auto';
+        }
+        if (typeof window.clearGhostSuggestion === 'function') {
+            window.clearGhostSuggestion();
         }
         inputField.disabled = true;
 
@@ -2162,6 +2379,267 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
 
+    // --- Zero-Token Chat-Context Inline Ghost Autocomplete (Tab to Accept) ---
+    const ghostEl = document.getElementById('user-input-ghost');
+    let _activeGhostSuffix = '';
+    let _ghostDismissedFor = null;
+
+    function _cleanSuggestionText(str, maxLen = 84) {
+        const clean = String(str || '').replace(/\s+/g, ' ').trim();
+        if (!clean || clean.length > maxLen) return '';
+        return clean;
+    }
+
+    function _buildChatContextSuggestions() {
+        const historyRoot = document.getElementById('chat-history');
+        if (!historyRoot || historyRoot.classList.contains('hidden')) {
+            return { emptyStarter: '', candidates: [] };
+        }
+
+        const allMsgs = Array.from(historyRoot.querySelectorAll('.message'));
+        if (allMsgs.length === 0) {
+            return { emptyStarter: '', candidates: [] };
+        }
+
+        const recentMsgs = allMsgs.slice(-6);
+        const aiMsgs = recentMsgs.filter(m => m.classList.contains('ai'));
+        const userMsgs = recentMsgs.filter(m => m.classList.contains('user'));
+        const lastAi = aiMsgs.length ? aiMsgs[aiMsgs.length - 1] : null;
+        const lastAiContent = lastAi ? lastAi.querySelector('.msg-content') : null;
+        const lastAiText = lastAiContent ? (lastAiContent.innerText || lastAiContent.textContent || '') : '';
+
+        const candidates = [];
+        const seen = new Set();
+        const pushUnique = (txt) => {
+            const c = _cleanSuggestionText(txt);
+            if (!c) return;
+            const k = c.toLowerCase();
+            if (!seen.has(k)) {
+                seen.add(k);
+                candidates.push(c);
+            }
+        };
+
+        // 1. Direct answers to questions / offers in the latest AI message
+        if (lastAiText) {
+            const offerRegex = /(?:would you like me to|do you want me to|should i|want me to|shall i|can i|let me know if you(?:'d| would)? like (?:me )?to)\s+([^?.!\n]{6,85})/gi;
+            let m;
+            while ((m = offerRegex.exec(lastAiText)) !== null) {
+                const action = m[1].replace(/[.,:;]+$/, '').trim();
+                if (action) {
+                    pushUnique(`Yes, ${action}`);
+                    pushUnique(`Yes, go ahead and ${action}`);
+                    pushUnique(`No, instead `);
+                }
+            }
+
+            // Bullet / numbered next steps offered in the latest AI reply
+            const lines = lastAiText.split('\n').map(l => l.trim()).filter(Boolean);
+            for (const line of lines) {
+                const stepMatch = line.match(/^(?:\d+[.)]|[-*•])\s+(.{6,85})$/);
+                if (stepMatch && stepMatch[1]) {
+                    const item = stepMatch[1].replace(/[`*_]+/g, '').replace(/[.:;]+$/, '').trim();
+                    if (item && !item.toLowerCase().startsWith('http')) {
+                        pushUnique(`Go ahead with: ${item}`);
+                        pushUnique(item);
+                    }
+                }
+            }
+
+            // Error / failure follow-ups if latest AI response mentioned an error
+            if (/\b(?:error|failed|exception|traceback|bug|issue|warning)\b/i.test(lastAiText)) {
+                pushUnique('Fix this error and verify it works');
+                pushUnique('Explain why that failed');
+            }
+        }
+
+        // 2. Concrete files, commands, symbols, and URLs discussed in recent messages
+        const codeTokens = [];
+        const fileTokens = [];
+        const urlTokens = [];
+        const combinedText = recentMsgs
+            .map(m => (m.dataset && m.dataset.rawPrompt) ? m.dataset.rawPrompt : (m.innerText || m.textContent || ''))
+            .join('\n');
+
+        recentMsgs.forEach(m => {
+            m.querySelectorAll('code').forEach(el => {
+                const t = (el.textContent || '').trim();
+                if (t.length >= 3 && t.length <= 64 && !t.includes('\n')) {
+                    codeTokens.push(t);
+                }
+            });
+        });
+
+        const fileMatches = combinedText.match(/\b[\w.-]+\.(?:py|js|ts|tsx|jsx|html|css|json|md|sh|yml|yaml|txt|xml|env|sql|pdf)\b/gi) || [];
+        fileMatches.forEach(f => fileTokens.push(f));
+
+        const urlMatches = combinedText.match(/https?:\/\/[^\s<>)"']{8,75}/gi) || [];
+        urlMatches.forEach(u => urlTokens.push(u.replace(/[.,;]+$/, '')));
+
+        const uniqueFiles = [...new Set(fileTokens.reverse())].slice(0, 5);
+        const uniqueUrls = [...new Set(urlTokens.reverse())].slice(0, 3);
+        const uniqueCode = [...new Set(codeTokens.reverse())].slice(0, 6);
+
+        for (const f of uniqueFiles) {
+            pushUnique(`Update ${f} to `);
+            pushUnique(`Explain what changed in ${f}`);
+            pushUnique(`Check ${f} for errors`);
+            pushUnique(`Undo the changes in ${f}`);
+        }
+        for (const u of uniqueUrls) {
+            pushUnique(`Open ${u} and check it`);
+            pushUnique(`Verify ${u}`);
+        }
+        for (const c of uniqueCode) {
+            if (/^(?:npm|git|python|pytest|node|curl|pip|docker|vercel)\b/i.test(c)) {
+                pushUnique(`Run ${c}`);
+            } else {
+                pushUnique(`Explain ${c} in detail`);
+                pushUnique(`Update ${c} to `);
+            }
+        }
+
+        // 3. Recent user prompts in this same chat (for quick refinement / repetition)
+        for (let i = userMsgs.length - 1; i >= 0; i--) {
+            const rawPrompt = (userMsgs[i].dataset && userMsgs[i].dataset.rawPrompt) || '';
+            if (rawPrompt.trim()) pushUnique(rawPrompt);
+        }
+
+        // 4. Contextual phrases & keywords from the live chat for inline mid-sentence completion
+        const chatPhrases = new Set();
+        const sentences = combinedText.split(/[\n.!?;]+/).map(s => s.trim()).filter(s => s.length >= 8 && s.length <= 90);
+        for (let i = sentences.length - 1; i >= 0 && chatPhrases.size < 40; i--) {
+            const s = sentences[i].replace(/[`*_#]+/g, '').trim();
+            if (s.length >= 8 && s.length <= 80) chatPhrases.add(s);
+        }
+        const words = combinedText.match(/\b[A-Za-z_][A-Za-z0-9_./-]{3,38}\b/g) || [];
+        for (let i = words.length - 1; i >= 0 && chatPhrases.size < 90; i--) {
+            chatPhrases.add(words[i]);
+        }
+        for (const p of chatPhrases) {
+            pushUnique(p);
+        }
+
+        const emptyStarter = candidates.length > 0 ? candidates[0] : '';
+        return { emptyStarter, candidates };
+    }
+
+    window.recordPromptHistory = function() {
+        // Prompts are read live from the active #chat-history conversation (zero cross-chat generic noise)
+    };
+
+    function _findGhostSuffix(rawValue) {
+        if (!inputField || inputField.disabled || isProcessingText || isRecording) return '';
+        if (_ghostDismissedFor !== null && _ghostDismissedFor === rawValue) return '';
+        if (inputField.selectionStart !== rawValue.length || inputField.selectionEnd !== rawValue.length) return '';
+
+        const ctx = _buildChatContextSuggestions();
+        if (ctx.candidates.length === 0) return '';
+
+        // Empty + focused: show the top contextual follow-up from the current chat
+        if (rawValue.length === 0) {
+            if (document.activeElement !== inputField) return '';
+            const ph = (inputField.placeholder || '').toLowerCase();
+            if (ph.includes('authentication') || ph.includes('listening') || ph.includes('processing')) return '';
+            return ctx.emptyStarter;
+        }
+
+        const lowerRaw = rawValue.toLowerCase();
+        if (!rawValue.trimStart()) return '';
+
+        // 1. Direct prefix match against contextual follow-ups & chat entities
+        for (const candidate of ctx.candidates) {
+            if (candidate.length > rawValue.length && candidate.toLowerCase().startsWith(lowerRaw)) {
+                return candidate.slice(rawValue.length);
+            }
+        }
+
+        // 2. Match current partial word/clause at the tail of what the user is typing against chat entities/phrases
+        const tailMatch = rawValue.match(/([A-Za-z0-9_./-]{2,})$/);
+        if (tailMatch && tailMatch[1]) {
+            const tail = tailMatch[1];
+            const lowerTail = tail.toLowerCase();
+            for (const candidate of ctx.candidates) {
+                if (candidate.length > tail.length && candidate.toLowerCase().startsWith(lowerTail)) {
+                    return candidate.slice(tail.length);
+                }
+            }
+        }
+
+        return '';
+    }
+
+    function _syncInputAndGhostHeight() {
+        inputField.style.height = 'auto';
+        const ghostHeight = ghostEl && _activeGhostSuffix ? ghostEl.scrollHeight : 0;
+        const targetHeight = Math.min(150, Math.max(24, inputField.scrollHeight, ghostHeight));
+        inputField.style.height = targetHeight + 'px';
+        if (ghostEl) {
+            ghostEl.scrollTop = inputField.scrollTop;
+        }
+    }
+
+    function _renderGhostSuggestion() {
+        if (!ghostEl || !inputField) return;
+        const raw = inputField.value || '';
+        if (_ghostDismissedFor !== null && _ghostDismissedFor !== raw) {
+            _ghostDismissedFor = null;
+        }
+
+        const suffix = _findGhostSuffix(raw);
+        _activeGhostSuffix = suffix;
+        ghostEl.innerHTML = '';
+
+        if (!suffix) {
+            inputField.classList.remove('has-ghost');
+            _syncInputAndGhostHeight();
+            return;
+        }
+
+        inputField.classList.add('has-ghost');
+
+        const prefixSpan = document.createElement('span');
+        prefixSpan.className = 'ghost-prefix';
+        prefixSpan.textContent = raw;
+
+        const suffixSpan = document.createElement('span');
+        suffixSpan.className = 'ghost-suffix';
+        suffixSpan.textContent = suffix;
+
+        const tabPill = document.createElement('span');
+        tabPill.className = 'ghost-tab-pill';
+        tabPill.textContent = 'Tab';
+
+        ghostEl.appendChild(prefixSpan);
+        ghostEl.appendChild(suffixSpan);
+        ghostEl.appendChild(tabPill);
+        _syncInputAndGhostHeight();
+    }
+
+    window.refreshGhostSuggestion = _renderGhostSuggestion;
+
+    window.clearGhostSuggestion = function() {
+        _activeGhostSuffix = '';
+        _ghostDismissedFor = null;
+        if (ghostEl) ghostEl.innerHTML = '';
+        if (inputField) {
+            inputField.classList.remove('has-ghost');
+            inputField.style.height = 'auto';
+            inputField.style.height = Math.min(150, Math.max(24, inputField.scrollHeight)) + 'px';
+        }
+    };
+
+    function _acceptGhostSuggestion() {
+        if (!_activeGhostSuffix || !inputField || inputField.disabled) return false;
+        const nextVal = (inputField.value || '') + _activeGhostSuffix;
+        inputField.value = nextVal;
+        _activeGhostSuffix = '';
+        _ghostDismissedFor = null;
+        inputField.setSelectionRange(nextVal.length, nextVal.length);
+        _renderGhostSuggestion();
+        return true;
+    }
+
     // Event Listeners
     sendBtn.addEventListener('click', (e) => {
         if (e) e.preventDefault();
@@ -2169,15 +2647,46 @@ document.addEventListener('DOMContentLoaded', () => {
         else sendText();
     });
     inputField.addEventListener('keydown', (e) => {
+        if (e.key === 'Tab' && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey && _activeGhostSuffix) {
+            e.preventDefault();
+            _acceptGhostSuggestion();
+            return;
+        }
+        if (
+            e.key === 'ArrowRight' &&
+            !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey &&
+            _activeGhostSuffix &&
+            inputField.value.length > 0 &&
+            inputField.selectionStart === inputField.value.length &&
+            inputField.selectionEnd === inputField.value.length
+        ) {
+            e.preventDefault();
+            _acceptGhostSuggestion();
+            return;
+        }
+        if (e.key === 'Escape' && _activeGhostSuffix) {
+            e.preventDefault();
+            _ghostDismissedFor = inputField.value || '';
+            _renderGhostSuggestion();
+            return;
+        }
         if (e.key === 'Enter' && !e.shiftKey) {
             e.preventDefault();
             sendText();
         }
     });
-    
-    inputField.addEventListener('input', function() {
-        this.style.height = 'auto';
-        this.style.height = (this.scrollHeight) + 'px';
+
+    inputField.addEventListener('input', _renderGhostSuggestion);
+    inputField.addEventListener('keyup', (e) => {
+        if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'Home' || e.key === 'End') {
+            _renderGhostSuggestion();
+        }
+    });
+    inputField.addEventListener('click', _renderGhostSuggestion);
+    inputField.addEventListener('focus', _renderGhostSuggestion);
+    inputField.addEventListener('blur', () => window.clearGhostSuggestion());
+    inputField.addEventListener('scroll', () => {
+        if (ghostEl) ghostEl.scrollTop = inputField.scrollTop;
     });
     micBtn.addEventListener('click', startVoice);
 

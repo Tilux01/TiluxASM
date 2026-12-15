@@ -397,7 +397,6 @@
                 </div>
                 <div class="plan-dialogue-header">
                     <div class="plan-header-left">
-                        <i class="fa-solid fa-list-check plan-header-icon"></i>
                         <span class="plan-header-title">Execution Plan</span>
                         <span id="plan-count-badge" class="plan-count-badge">0/0</span>
                     </div>
@@ -405,7 +404,9 @@
                         <i id="plan-collapse-icon" class="fa-solid fa-chevron-up"></i>
                     </button>
                 </div>
+                <div id="plan-stepper-row" class="plan-stepper-row" aria-label="Step Progress"></div>
                 <ul id="plan-steps-list" class="plan-steps-list"></ul>
+                <button type="button" id="plan-footer-btn" class="plan-footer-btn hidden" onclick="togglePlanShowAll()"></button>
             </aside>
 
             <div class="chat-container">
@@ -443,7 +444,10 @@
                     <div class="input-box">
                         <div class="input-top">
                             <i class="fa-solid fa-sparkles spark-icon"></i>
-                            <textarea id="user-input" placeholder="Verifying authentication..." autocomplete="off" rows="1" disabled="true"></textarea>
+                            <div class="input-ghost-wrap">
+                                <div id="user-input-ghost" class="user-input-ghost" aria-hidden="true"></div>
+                                <textarea id="user-input" placeholder="Verifying authentication..." autocomplete="off" rows="1" disabled="true"></textarea>
+                            </div>
                         </div>
                         <div class="input-bottom">
                             <div class="input-tools">

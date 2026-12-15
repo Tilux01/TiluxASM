@@ -20,6 +20,8 @@ export default function App() {
   const [streamingReply, setStreamingReply] = useState('');
   const [statusDetail, setStatusDetail] = useState('Tilux is processing on PC...');
   const [sessionId, setSessionId] = useState(null);
+  const [plan, setPlan] = useState([]);
+  const [subEvents, setSubEvents] = useState([]);
   const [showScanner, setShowScanner] = useState(false);
 
   const socketRef = useRef(null);
@@ -164,6 +166,29 @@ export default function App() {
           setStatusDetail(String(lastEv.content).slice(0, 80));
         }
       }
+      if (Array.isArray(data.events) && data.events.length > 0) {
+        const nested = [];
+        data.events.forEach((ev) => {
+          const kids = ev && Array.isArray(ev.children) ? ev.children : [];
+          kids.forEach((k) => {
+            if (k && k.content) nested.push(String(k.content).slice(0, 120));
+          });
+        });
+        setSubEvents(nested);
+      }
+    });
+    socket.on('agent_plan', (data) => {
+      if (!data) return;
+      if (data.session_id && sessionIdRef.current && data.session_id !== sessionIdRef.current) return;
+      const steps = Array.isArray(data.steps) ? data.steps : [];
+      const cleanSteps = [];
+      steps.forEach((st) => {
+        if (!st || !st.title) return;
+        const raw = String(st.status || 'pending').toLowerCase();
+        const stt = ['pending', 'in_progress', 'done', 'failed', 'skipped'].includes(raw) ? raw : 'pending';
+        cleanSteps.push({ title: String(st.title).slice(0, 90), status: stt });
+      });
+      setPlan(cleanSteps);
     });
     socket.on('agent_token', (data) => {
       if (!data || typeof data.text !== 'string') return;
@@ -175,6 +200,7 @@ export default function App() {
       if (data && data.session_id && sessionIdRef.current && data.session_id !== sessionIdRef.current) return;
       setLoading(false);
       setStreamingReply('');
+      setSubEvents([]);
       setStatusDetail('Tilux is processing on PC...');
       if (data && data.session_id) {
         sessionIdRef.current = data.session_id;
@@ -292,6 +318,8 @@ export default function App() {
     setMessages(prev => [...prev, { id: Date.now().toString(), sender: 'user', text: userText }]);
     setPrompt('');
     setStreamingReply('');
+    setPlan([]);
+    setSubEvents([]);
     setStatusDetail('Sending to PC...');
     setLoading(true);
     socketRef.current.emit('send_prompt', { text: userText, token: tokenRef.current || token, session_id: sessionIdRef.current || sessionId });
@@ -301,6 +329,7 @@ export default function App() {
     if (!socketRef.current) return;
     socketRef.current.emit('stop_task', { token: tokenRef.current || token, session_id: sessionIdRef.current || sessionId });
     setStreamingReply('');
+    setSubEvents([]);
     setStatusDetail('Stopping task...');
     setLoading(false);
   };
@@ -320,6 +349,8 @@ export default function App() {
     hostIdRef.current = '';
     setSessionId(null);
     setStreamingReply('');
+    setPlan([]);
+    setSubEvents([]);
     setLoading(false);
     setMessages([]);
     setStatusText('Disconnected');
@@ -543,6 +574,49 @@ export default function App() {
               contentContainerStyle={styles.messageList}
             />
 
+            {plan.length > 0 && (
+              <View style={styles.planCard}>
+                <View style={styles.planHeader}>
+                  <Text style={styles.planTitle}>PLAN</Text>
+                  <Text style={styles.planCount}>
+                    {plan.filter((s) => s.status === 'done').length}/{plan.length}
+                  </Text>
+                </View>
+                <ScrollView style={styles.planScroll} nestedScrollEnabled showsVerticalScrollIndicator={false}>
+                  {plan.map((step, idx) => (
+                    <View key={`${idx}-${step.title}`} style={styles.planRow}>
+                      <Text
+                        style={[
+                          styles.planMark,
+                          step.status === 'done' && styles.planMarkDone,
+                          step.status === 'in_progress' && styles.planMarkActive,
+                          step.status === 'failed' && styles.planMarkFailed
+                        ]}
+                      >
+                        {step.status === 'done' ? '\u2713' : step.status === 'in_progress' ? '\u25D0' : step.status === 'failed' ? '\u2715' : step.status === 'skipped' ? '\u2013' : '\u25CB'}
+                      </Text>
+                      <Text
+                        style={[styles.planStepText, step.status === 'done' && styles.planStepDone]}
+                        numberOfLines={2}
+                      >
+                        {step.title}
+                      </Text>
+                    </View>
+                  ))}
+                </ScrollView>
+              </View>
+            )}
+
+            {loading && subEvents.length > 0 && (
+              <View style={styles.subLogBox}>
+                {subEvents.slice(-4).map((line, i) => (
+                  <Text key={`${i}-${line}`} style={styles.subLogLine} numberOfLines={1}>
+                    {'\u2514 '}{line}
+                  </Text>
+                ))}
+              </View>
+            )}
+
             {loading && (
               <View style={styles.loadingRow}>
                 <ActivityIndicator size="small" color="#00F2FE" />
@@ -695,5 +769,73 @@ const styles = StyleSheet.create({
     color: '#94A3B8',
     fontSize: 11,
     fontWeight: '500'
+  },
+  planCard: {
+    marginHorizontal: 14,
+    marginBottom: 6,
+    borderRadius: 12,
+    backgroundColor: 'rgba(0,242,254,0.05)',
+    borderWidth: 1,
+    borderColor: 'rgba(0,242,254,0.18)',
+    paddingHorizontal: 10,
+    paddingTop: 7,
+    paddingBottom: 5
+  },
+  planHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 4
+  },
+  planTitle: {
+    color: '#00F2FE',
+    fontSize: 10,
+    fontWeight: '800',
+    letterSpacing: 1.2
+  },
+  planCount: {
+    color: '#94A3B8',
+    fontSize: 10,
+    fontWeight: '700'
+  },
+  planScroll: {
+    maxHeight: 92
+  },
+  planRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    paddingVertical: 2
+  },
+  planMark: {
+    color: '#64748B',
+    fontSize: 11,
+    width: 16,
+    fontWeight: '700'
+  },
+  planMarkDone: { color: '#34D399' },
+  planMarkActive: { color: '#00F2FE' },
+  planMarkFailed: { color: '#F87171' },
+  planStepText: {
+    flex: 1,
+    color: '#CBD5E1',
+    fontSize: 11.5,
+    lineHeight: 15
+  },
+  planStepDone: {
+    color: '#64748B',
+    textDecorationLine: 'line-through'
+  },
+  subLogBox: {
+    marginHorizontal: 14,
+    marginBottom: 6,
+    paddingLeft: 10,
+    borderLeftWidth: 2,
+    borderLeftColor: 'rgba(0,242,254,0.25)'
+  },
+  subLogLine: {
+    color: '#7C8BA1',
+    fontSize: 10.5,
+    fontStyle: 'italic',
+    lineHeight: 14
   },
 });

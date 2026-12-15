@@ -348,8 +348,16 @@ document.addEventListener('DOMContentLoaded', () => {
                     if (ev.status === "running") {
                         if (el.dataset.status !== "running") {
                             el.dataset.status = "running";
-                            let label = ev.type === "think" ? "Thinking..." : "Running a command...";
-                            el.innerHTML = `<span class="event-running"><i class="fa-solid fa-circle-notch fa-spin"></i> ${label}</span>`;
+                            const contentStr = String(ev.content || '').trim();
+                            const isSubagent = /delegate_codebase_scan|review_and_verify/.test(contentStr);
+                            if (isSubagent) el.dataset.subagent = "true";
+                            let label = ev.type === "think" ? "Thinking..." : (isSubagent ? "Subagent exploring the codebase..." : "Running a command...");
+                            const kidsCount = Array.isArray(ev.children) ? ev.children.length : 0;
+                            if (kidsCount) {
+                                el.innerHTML = `<details class="ai-steps-details"${isOpen ? ' open' : ''}><summary class="ai-steps-summary"><i class="fa-solid fa-circle-notch fa-spin" style="color: #a855f7;"></i> ${label}</summary></details>`;
+                            } else {
+                                el.innerHTML = `<span class="event-running"><i class="fa-solid fa-circle-notch fa-spin"></i> ${label}</span>`;
+                            }
                             didUpdate = true;
                         }
                     } else if (ev.status === "completed") {
@@ -358,13 +366,39 @@ document.addEventListener('DOMContentLoaded', () => {
                             el.dataset.completed = "true";
                             el.dataset.contentHash = contentStr;
                             let durStr = ev.duration ? ` for ${ev.duration}` : "";
-                            let label = ev.type === "think" ? `Thought${durStr}` : `Ran a command${durStr}`;
+                            const isSubagent = ev.type !== "think" && /delegate_codebase_scan|review_and_verify/.test(contentStr);
+                            if (isSubagent) el.dataset.subagent = "true";
+                            let label = ev.type === "think" ? `Thought${durStr}` : (isSubagent ? `Subagent explored the codebase${durStr}` : `Ran a command${durStr}`);
                             let rawEvContent = ev.content || "";
                             if (ev.type === "think" && /\b(?:rule|rules|instruction|prompt|guardrail|policy|cannot\s+reveal|not\s+reveal|share\s+information)\b/i.test(rawEvContent)) {
                                 rawEvContent = "Analyzed query and planned execution.";
                             }
                             let content = rawEvContent ? (typeof marked !== 'undefined' ? String(marked.parse(String(rawEvContent).trim())).trim().replace(/(<p>\s*(<br\s*\/?>)?\s*<\/p>|<br\s*\/?>|\s)+$/gi, '').trim() : rawEvContent.replace(/</g, "&lt;").replace(/>/g, "&gt;")) : "Finished thinking.";
                             el.innerHTML = `<details class="ai-steps-details"${isOpen ? ' open' : ''}><summary class="ai-steps-summary"><i class="fa-solid fa-chevron-right arrow-icon"></i> ${label}</summary><div class="ai-step"><i class="fa-solid fa-code-commit" style="margin-top: 4px;"></i> <div class="ai-step-content">${content}</div></div></details>`;
+                            didUpdate = true;
+                        }
+                    }
+
+                    // Nested subagent activity log (rides on ev.children, survives completion re-render)
+                    if (Array.isArray(ev.children) && ev.children.length) {
+                        let sub = el.querySelector('.ev-sublog');
+                        const lastKid = ev.children[ev.children.length - 1] || {};
+                        const subStamp = `${ev.children.length}|${String(lastKid.content || '')}`;
+                        if (!sub || el.dataset.subStamp !== subStamp) {
+                            el.dataset.subStamp = subStamp;
+                            if (!sub) {
+                                sub = document.createElement('div'); sub.className = 'ev-sublog';
+                                const dHost = el.querySelector('details');
+                                if (dHost) dHost.appendChild(sub); else el.appendChild(sub);
+                            }
+                            const _esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, m => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[m]));
+                            sub.innerHTML = ev.children.map(c => `<div class="ev-subline"><i class="fa-solid fa-angle-right"></i><span>${_esc(c.content)}</span></div>`).join('');
+                            const sumEl = el.querySelector('details > summary');
+                            if (sumEl) {
+                                let cnt = sumEl.querySelector('.ev-subcount');
+                                if (!cnt) { cnt = document.createElement('span'); cnt.className = 'ev-subcount'; sumEl.appendChild(cnt); }
+                                cnt.textContent = ` ${ev.children.length} ${ev.children.length === 1 ? 'step' : 'steps'}`;
+                            }
                             didUpdate = true;
                         }
                     }
@@ -376,8 +410,27 @@ document.addEventListener('DOMContentLoaded', () => {
             setReply: function(text, workedFor) {
                 const container = document.getElementById(`events-container-${loadingId}`);
                 if (container) {
-                    container.innerHTML = '';
-                    container.style.display = 'none';
+                    const keep = Array.from(container.children).filter(c => c.dataset && c.dataset.subagent === "true");
+                    if (keep.length) {
+                        Array.from(container.children).forEach(c => { if (!keep.includes(c)) c.remove(); });
+                        keep.forEach(c => {
+                            c.style.display = '';
+                            const stepCount = c.querySelectorAll('.ev-subline').length;
+                            c.querySelectorAll('details').forEach(d => {
+                                const sum = d.querySelector('summary');
+                                if (sum && sum.querySelector('.fa-circle-notch')) {
+                                    const baseTxt = (sum.textContent || '').replace(/\s*\d+\s*steps?\s*$/i, '').replace(/\.\.\.\s*$/, '').trim() || 'Subagent explored the codebase';
+                                    sum.innerHTML = `<i class="fa-solid fa-chevron-right arrow-icon"></i> ${baseTxt}${stepCount ? ` · ${stepCount} step${stepCount > 1 ? 's' : ''}` : ''}`;
+                                }
+                                d.open = false;
+                            });
+                            c.dataset.finalized = "true";
+                        });
+                        container.style.display = '';
+                    } else {
+                        container.innerHTML = '';
+                        container.style.display = 'none';
+                    }
                 }
                 const textResponse = document.getElementById(`text-response-${loadingId}`);
                 if (textResponse) {
