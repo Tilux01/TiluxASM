@@ -1,4 +1,34 @@
 const { app, BrowserWindow, ipcMain, Notification, nativeImage, Menu, shell, nativeTheme, Tray } = require('electron');
+const path = require('path');
+const fs = require('fs');
+const { spawn, exec } = require('child_process');
+const { sendOtpEmail, verifyOtpLocally } = require('./mailer');
+
+// ── Process identity ────────────────────────────────────────────────────────
+// The OS process list (ps, top, Task Manager, xprop WM_CLASS) must report
+// "TiluxASM" instead of the generic "electron" runtime name.
+app.setName('TiluxASM');
+try { process.title = 'TiluxASM'; } catch (_) {}
+try { app.commandLine.appendSwitch('class', 'TiluxASM'); } catch (_) {}
+
+// ── Legacy user-data adoption ───────────────────────────────────────────────
+// app.setName() above moves Electron's default userData folder to
+// "TiluxASM", but existing installs already keep their backend, venv,
+// settings.json, pairing tokens and chat history inside "Tilux" (packaged) or
+// "tilux-client" (dev). Adopt the legacy folder when it is the only one that
+// has a backend, otherwise the app would look like a brand new install and
+// lose the user's account, pairing and voice settings.
+try {
+    const appDataDir = app.getPath('appData');
+    const newUserData = path.join(appDataDir, 'TiluxASM');
+    const legacyUserData = ['Tilux', 'tilux-client']
+        .map((n) => path.join(appDataDir, n))
+        .find((d) => fs.existsSync(path.join(d, 'backend')));
+    if (legacyUserData && !fs.existsSync(path.join(newUserData, 'backend'))) {
+        app.setPath('userData', legacyUserData);
+        try { process.env.TILUX_USER_DATA = legacyUserData; } catch (_) {}
+    }
+} catch (_) {}
 
 // Lightweight & Performance Flags
 // Limits V8 heap to prevent runaway memory usage, disables expensive native occlusion checks on Windows
@@ -17,16 +47,15 @@ if (!gotTheLock) {
 
 // Completely disable Electron default application menu across all windows
 Menu.setApplicationMenu(null);
-const path = require('path');
-const fs = require('fs');
-const { spawn, exec } = require('child_process');
-const { sendOtpEmail, verifyOtpLocally } = require('./mailer');
 
 let pyProc = null;
 let mainWindow = null;
 let tray = null;
 let isAppQuitting = false;
-let keepBackendOnQuit = false;
+// The Python backend is a long-lived background service: closing the Electron
+// shell must never take it down unless the user explicitly asks for it.
+let keepBackendOnQuit = true;
+let shutdownStarted = false;
 
 app.on('second-instance', (event, commandLine, workingDirectory) => {
     if (Array.isArray(commandLine) && commandLine.includes('--widget')) {
@@ -325,22 +354,29 @@ async function setupAndRunBackend() {
         try {
             // NEVER use shell: true on Windows when executing a binary executable!
             // When shell: true is used, cmd.exe /c fails on paths with spaces (e.g. C:\Program Files)
-            pyProc = spawn(pyExe, spawnArgs, { 
-                cwd: backendCwd, 
+            // The backend is spawned DETACHED with its stdio wired straight to the
+            // persistent log file. That way it keeps running - and keeps logging -
+            // after the Electron shell exits, with no broken-pipe crashes.
+            let childLogFd = 'ignore';
+            try { childLogFd = fs.openSync(logFilePath, 'a'); } catch (_) { childLogFd = 'ignore'; }
+
+            pyProc = spawn(pyExe, spawnArgs, {
+                cwd: backendCwd,
                 shell: false,
                 windowsHide: true,
-                env: customEnv
+                env: customEnv,
+                detached: true,
+                stdio: ['ignore', childLogFd, childLogFd]
             });
-            console.log('Python backend spawned successfully.');
-            if (logStream) logStream.write(`Spawned PID: ${pyProc.pid}\n`);
-            pyProc.stdout.on('data', (data) => {
-                console.log(`Python: ${data.toString()}`);
-                if (logStream) logStream.write(`[STDOUT] ${data.toString()}`);
-            });
-            pyProc.stderr.on('data', (data) => {
-                console.error(`Python Error: ${data.toString()}`);
-                if (logStream) logStream.write(`[STDERR] ${data.toString()}`);
-            });
+
+            // The child holds its own duplicate of the descriptor now - release ours.
+            if (typeof childLogFd === 'number') {
+                try { fs.closeSync(childLogFd); } catch (_) {}
+            }
+            try { pyProc.unref(); } catch (_) {}
+
+            console.log('Python backend spawned successfully (detached, survives shell exit).');
+            if (logStream) logStream.write(`Spawned PID: ${pyProc.pid} (detached)\n`);
             pyProc.on('error', (err) => {
                 console.error('Failed to spawn Python process:', err);
                 if (logStream) logStream.write(`[ERROR] ${err.stack || err.message}\n`);
@@ -377,6 +413,65 @@ async function setupAndRunBackend() {
             mainWindow.loadFile(path.join(__dirname, 'src', 'index.html'));
         });
     }
+}
+
+// ── Shutdown orchestration ──────────────────────────────────────────────────
+// Closing the desktop shell must:
+//   1. cancel whatever task the backend is busy with right now,
+//   2. leave the Python server (and its tunnel) running in the background,
+//   3. exit Electron cleanly.
+function stopActiveTask(timeoutMs = 1500) {
+    return new Promise((resolve) => {
+        let done = false;
+        const finish = () => { if (!done) { done = true; resolve(); } };
+        try {
+            const http = require('http');
+            const req = http.request({
+                host: '127.0.0.1',
+                port: 8932,
+                path: '/api/stop',
+                method: 'POST',
+                headers: { 'Content-Length': 0 }
+            }, (res) => {
+                res.resume();
+                res.on('end', finish);
+            });
+            req.on('error', finish);
+            req.setTimeout(timeoutMs, () => {
+                try { req.destroy(); } catch (_) {}
+                finish();
+            });
+            req.end();
+            // Belt and braces: never let a hung socket block the user's exit.
+            setTimeout(finish, timeoutMs + 150);
+        } catch (_) {
+            finish();
+        }
+    });
+}
+
+async function shutdownApp({ keepServer = true } = {}) {
+    if (shutdownStarted) return;
+    shutdownStarted = true;
+    isAppQuitting = true;
+    keepBackendOnQuit = keepServer;
+
+    // Window vanishes immediately so the UI feels instant
+    try { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.hide(); } catch (_) {}
+
+    // Cancel an in-flight task so nothing keeps working headless in the background
+    try { await stopActiveTask(); } catch (_) {}
+
+    // Either detaches from the server (keepServer) or kills it (Quit Everything)
+    exitPythonProcess();
+
+    for (const win of [mainWindow, wakeWindow]) {
+        try { if (win && !win.isDestroyed()) win.destroy(); } catch (_) {}
+    }
+    try { if (tray && !tray.isDestroyed()) tray.destroy(); } catch (_) {}
+
+    // Hard exit: skips before-quit / will-quit so the backend can never be re-killed
+    app.exit(0);
 }
 
 function exitPythonProcess() {
@@ -463,17 +558,21 @@ function createWindow () {
         return { action: 'deny' };
     });
     
-    // Intercept window close to minimize to tray instead of killing the background voice server
+    // Closing the workspace window quits the Electron shell itself.
+    // The Python backend is a separate detached service: it stays alive,
+    // but any task it is currently running gets cancelled first.
     mainWindow.on('close', (event) => {
-        if (!isAppQuitting) {
-            event.preventDefault();
-            mainWindow.hide();
-            if (mainWindow && !mainWindow.isDestroyed()) {
-                try {
-                    mainWindow.webContents.session.clearCache();
-                } catch (_) {}
-            }
-        }
+        if (shutdownStarted || isAppQuitting) return;
+        event.preventDefault();
+        shutdownApp({ keepServer: true });
+    });
+
+    // Wipe the renderer cache as the window goes away so the next launch is clean
+    mainWindow.on('closed', () => {
+        try {
+            const { session } = require('electron');
+            session.defaultSession.clearCache().catch(() => {});
+        } catch (_) {}
     });
 
     mainWindow.on('hide', () => {
@@ -494,7 +593,7 @@ function createTray() {
     const iconPath = path.join(__dirname, 'src', iconName);
     const trayIcon = nativeImage.createFromPath(iconPath);
     tray = new Tray(!trayIcon.isEmpty() ? trayIcon : iconPath);
-    tray.setToolTip('Tilux AI Assistant (Listening in background)');
+    tray.setToolTip('Tilux ASM - backend server running in background');
 
     const contextMenu = Menu.buildFromTemplate([
         {
@@ -516,21 +615,15 @@ function createTray() {
         },
         { type: 'separator' },
         {
-            label: 'Quit Tilux (Keep Server & Tunnel Active)',
+            label: 'Close Window (Cancel Task, Server Stays Up)',
             click: () => {
-                isAppQuitting = true;
-                keepBackendOnQuit = true;
-                exitPythonProcess();
-                app.quit();
+                shutdownApp({ keepServer: true });
             }
         },
         {
             label: 'Quit Everything (Stop Server & Tunnel)',
             click: () => {
-                isAppQuitting = true;
-                keepBackendOnQuit = false;
-                exitPythonProcess();
-                app.quit();
+                shutdownApp({ keepServer: false });
             }
         }
     ]);
@@ -557,6 +650,9 @@ function createTray() {
 
 app.whenReady().then(async () => {
     app.setAppUserModelId("com.tilux.asm");
+    // Re-assert the process title after Chromium has finished booting
+    try { app.setName('TiluxASM'); } catch (_) {}
+    try { process.title = 'TiluxASM'; } catch (_) {}
     createTray();
 
     // Enable background autostart on system boot if packaged
@@ -620,16 +716,22 @@ app.whenReady().then(async () => {
 });
 
 app.on('window-all-closed', () => {
-    // Keep app running in tray so background wake word listening stays active!
+    // No windows left -> the Electron shell has nothing to show any more.
+    // Route through the normal shutdown so the task is cancelled and the
+    // Python backend keeps serving in the background.
+    if (!shutdownStarted) shutdownApp({ keepServer: true });
 });
 
-app.on('before-quit', () => {
-    isAppQuitting = true;
-    exitPythonProcess();
+app.on('before-quit', (event) => {
+    // Any other quit path (Cmd+Q, SIGTERM, OS logout) takes the same graceful
+    // route: cancel the active task, keep the backend alive.
+    if (shutdownStarted) return;
+    event.preventDefault();
+    shutdownApp({ keepServer: keepBackendOnQuit });
 });
 
 app.on('will-quit', () => {
-    isAppQuitting = true;
+    // Last-resort hook; shutdownApp() already exited hard via app.exit(0).
     exitPythonProcess();
 });
 
