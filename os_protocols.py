@@ -11,6 +11,7 @@ Provides the fastest and most reliable execution paths per operating system:
 
 import os
 import sys
+import json
 import platform
 import subprocess
 import urllib.parse
@@ -72,6 +73,9 @@ def resolve_spotify_uri(query: str) -> str:
 
 
 # =====================================================================
+from workspace_tools import compact_output
+
+
 # 1. WINDOWS PROTOCOL
 # =====================================================================
 class WindowsProtocol:
@@ -531,15 +535,13 @@ class WindowsProtocol:
                 capture_output=True, text=True, timeout=120
             )
             output = res.stdout.strip() or res.stderr.strip() or "Command completed successfully."
-            if len(output) > 40000:
-                output = output[:40000] + "\n\n... [OUTPUT TRUNCATED BY SYSTEM TO PREVENT TOKEN OVERFLOW]"
-            return output
+            return compact_output(output, max_chars=5000, label="command")
         except Exception as e:
             return f"Windows command execution failed: {str(e)}"
 
     @classmethod
     def find_ui_element(cls, target_text: str, app_name: str = "") -> dict | None:
-        """Fast Windows UI Automation lookup before falling back to screenshot OCR."""
+        """Fast Windows UI Automation lookup (pywinauto -> native .NET UIAutomationClient) before falling back to OCR."""
         needle = (target_text or "").strip().lower()
         if not needle:
             return None
@@ -583,6 +585,55 @@ class WindowsProtocol:
                         continue
         except Exception:
             pass
+
+        # Built-in .NET UIAutomationClient fallback (requires zero third-party packages on Windows)
+        if CURRENT_OS == "Windows":
+            try:
+                needle_b64 = json.dumps(needle)
+                app_b64 = json.dumps((app_name or "").strip().lower())
+                ps_uia = f"""
+                Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes;
+                $needle = {needle_b64};
+                $appHint = {app_b64};
+                $root = [System.Windows.Automation.AutomationElement]::RootElement;
+                $condWin = [System.Windows.Automation.Condition]::TrueCondition;
+                $wins = $root.FindAll([System.Windows.Automation.TreeScope]::Children, $condWin);
+                $hit = $null;
+                foreach ($w in $wins) {{
+                    try {{
+                        $wn = ($w.Current.Name + '').ToLower();
+                        if ($appHint -and -not $wn.Contains($appHint)) {{ continue }}
+                        $desc = $w.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condWin);
+                        $cap = [Math]::Min($desc.Count, 220);
+                        for ($i = 0; $i -lt $cap; $i++) {{
+                            $el = $desc.Item($i);
+                            $nm = ($el.Current.Name + '');
+                            $aid = ($el.Current.AutomationId + '');
+                            if (($nm.ToLower().Contains($needle)) -or ($aid.ToLower().Contains($needle))) {{
+                                $r = $el.Current.BoundingRectangle;
+                                if ($r.Width -gt 0 -and $r.Height -gt 0 -and -not [double]::IsInfinity($r.Left)) {{
+                                    $hit = @{{ cx = [int]($r.Left + $r.Width / 2); cy = [int]($r.Top + $r.Height / 2); matched_text = if ($nm) {{ $nm }} else {{ $aid }} }};
+                                    break;
+                                }}
+                            }}
+                        }}
+                        if ($hit) {{ break }}
+                    }} catch {{}}
+                }}
+                if ($hit) {{ $hit | ConvertTo-Json -Compress }}
+                """
+                res = cls._run_hidden_subprocess(
+                    ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps_uia],
+                    capture_output=True, text=True, timeout=4
+                )
+                raw_json = (res.stdout or "").strip()
+                if raw_json.startswith("{"):
+                    parsed = json.loads(raw_json)
+                    if "cx" in parsed and "cy" in parsed:
+                        parsed["engine"] = "Win32-PS-UIA"
+                        return parsed
+            except Exception:
+                pass
         return None
 
 
@@ -713,8 +764,20 @@ class MacOSProtocol:
         if args:
             cmd.extend(["--args"] + args)
         try:
-            subprocess.Popen(cmd, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            return {"status": "success", "os": "macOS", "action": "open_app", "output": f"Opened {app_name} on macOS"}
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=6)
+            if res.returncode == 0:
+                return {"status": "success", "os": "macOS", "action": "open_app", "output": f"Opened {app_name} on macOS"}
+            # Fallback to Spotlight bundle lookup (mdfind) when bundle name differs from common query
+            q_esc = app_clean.replace("'", "").replace('"', '')
+            md = subprocess.run(
+                ["mdfind", f"kMDItemKind == 'Application' && kMDItemFSName == '*{q_esc}*'c"],
+                capture_output=True, text=True, timeout=4
+            )
+            paths = [p.strip() for p in (md.stdout or "").splitlines() if p.strip().endswith(".app")]
+            if paths:
+                subprocess.Popen(["open", paths[0]] + (["--args"] + args if args else []), start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return {"status": "success", "os": "macOS", "action": "open_app", "output": f"Opened {paths[0]} on macOS"}
+            return {"status": "error", "os": "macOS", "action": "open_app", "output": (res.stderr or f"Application '{app_name}' not found on macOS").strip()}
         except Exception as e:
             return {"status": "error", "os": "macOS", "action": "open_app", "output": f"Failed to open {app_name}: {e}"}
 
@@ -742,7 +805,8 @@ class MacOSProtocol:
         shell = "/bin/zsh" if os.path.exists("/bin/zsh") else "/bin/bash"
         try:
             res = subprocess.run([shell, "-c", command], capture_output=True, text=True, timeout=120)
-            return res.stdout.strip() or res.stderr.strip() or "Command completed successfully."
+            out = res.stdout.strip() or res.stderr.strip() or "Command completed successfully."
+            return compact_output(out, max_chars=5000, label="command")
         except Exception as e:
             return f"macOS command execution failed: {str(e)}"
 

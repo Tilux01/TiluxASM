@@ -255,9 +255,9 @@ class _WarmBrowserManager:
             self._pw = self._pw_cm.__enter__()
             self._pw_mod_id = mod_id
 
-    def _get_context_in_worker(self, profile_name: str, channel: str | None):
+    def _get_context_in_worker(self, profile_name: str, channel: str | None, cdp_url: str | None = None):
         self._ensure_playwright_in_worker()
-        key = (profile_name or "default", channel or "")
+        key = (profile_name or "default", channel or "", cdp_url or "")
         cached = self._contexts.get(key)
         if cached is not None:
             ctx = cached.get("context")
@@ -275,14 +275,16 @@ class _WarmBrowserManager:
         browser = None
         context = None
         is_cdp = False
+        target_cdp = (cdp_url or "http://localhost:9222").rstrip("/")
         try:
-            with urllib.request.urlopen("http://localhost:9222/json/version", timeout=0.6) as cdp_check:
+            with urllib.request.urlopen(f"{target_cdp}/json/version", timeout=0.6) as cdp_check:
                 if cdp_check.status == 200:
-                    browser = self._pw.chromium.connect_over_cdp("http://localhost:9222")
+                    browser = self._pw.chromium.connect_over_cdp(target_cdp)
                     context = browser.contexts[0] if browser.contexts else browser.new_context()
                     is_cdp = True
         except Exception:
-            pass
+            if cdp_url:
+                raise RuntimeError(f"Could not connect to browser DevTools endpoint at {cdp_url}")
 
         if not context:
             user_data_dir = get_browser_user_data_dir(profile_name)
@@ -308,11 +310,11 @@ class _WarmBrowserManager:
         self._contexts[key] = entry
         return entry
 
-    def _run_task_in_worker(self, profile_name: str, channel: str | None, task_fn):
+    def _run_task_in_worker(self, profile_name: str, channel: str | None, task_fn, cdp_url: str | None = None):
         last_err = None
         for attempt in range(2):
-            key = (profile_name or "default", channel or "")
-            entry = self._get_context_in_worker(profile_name, channel)
+            key = (profile_name or "default", channel or "", cdp_url or "")
+            entry = self._get_context_in_worker(profile_name, channel, cdp_url=cdp_url)
             context = entry["context"]
             page = None
             created_page = False
@@ -365,17 +367,21 @@ class _WarmBrowserManager:
                 resp_q.put((True, None))
                 continue
             try:
-                profile_name, channel, task_fn = payload
-                res = self._run_task_in_worker(profile_name, channel, task_fn)
+                if len(payload) == 4:
+                    profile_name, channel, task_fn, cdp_url = payload
+                else:
+                    profile_name, channel, task_fn = payload
+                    cdp_url = None
+                res = self._run_task_in_worker(profile_name, channel, task_fn, cdp_url=cdp_url)
                 resp_q.put((True, res))
             except Exception as exc:
                 resp_q.put((False, exc))
 
-    def run_with_page(self, profile_name: str, channel: str | None, task_fn):
+    def run_with_page(self, profile_name: str, channel: str | None, task_fn, cdp_url: str | None = None):
         with self._lock:
             self._ensure_worker_unlocked()
         resp_q: queue.Queue = queue.Queue(maxsize=1)
-        self._queue.put(("run", (profile_name, channel, task_fn), resp_q))
+        self._queue.put(("run", (profile_name, channel, task_fn, cdp_url), resp_q))
         ok, payload = resp_q.get(timeout=45.0)
         if not ok:
             raise payload
@@ -461,11 +467,66 @@ def surf_read(url: str, max_chars: int = 6000) -> dict:
             "duration_seconds": round(time.time() - t0, 3)
         }
 
-def surf_interact(url: str, steps: list = None, timeout_ms: int = 15000, profile_name: str = "default", channel: str = None) -> dict:
+def _collect_aria_snapshot(page, limit: int = 45) -> dict:
+    """Assigns deterministic [e1]..[eN] DOM refs onto visible interactive controls and returns a compact snapshot."""
+    refs = page.evaluate(
+        """(maxItems) => {
+            const sel = 'button, a[href], input, select, textarea, [role="button"], [role="link"], [role="textbox"], [role="combobox"], [role="checkbox"], [role="tab"]';
+            const nodes = Array.from(document.querySelectorAll(sel));
+            const out = [];
+            let idx = 0;
+            for (const el of nodes) {
+                const st = window.getComputedStyle(el);
+                if (!st || st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') continue;
+                const r = el.getBoundingClientRect();
+                if (r.width <= 0 || r.height <= 0) continue;
+                idx += 1;
+                if (idx > maxItems) break;
+                const ref = 'e' + idx;
+                el.setAttribute('data-tilux-ref', ref);
+                const role = el.getAttribute('role') || el.tagName.toLowerCase();
+                const name = (el.getAttribute('aria-label') || el.innerText || el.placeholder || el.value || el.name || el.id || '').replace(/\\s+/g, ' ').trim().slice(0, 60);
+                const typeAttr = el.type ? ('[' + el.type + ']') : '';
+                const href = (el.tagName.toLowerCase() === 'a' && el.getAttribute('href')) ? (' -> ' + el.getAttribute('href').slice(0, 60)) : '';
+                out.push(`[${ref}] ${role}${typeAttr} "${name}"${href}`);
+            }
+            const bodyText = (document.body ? document.body.innerText : '').replace(/\\s+/g, ' ').trim().slice(0, 1200);
+            return { refs: out, excerpt: bodyText };
+        }""",
+        limit,
+    )
+    return refs if isinstance(refs, dict) else {"refs": [], "excerpt": ""}
+
+
+def surf_snapshot(url: str, profile_name: str = "default", channel: str = None, cdp_url: str = None, timeout_ms: int = 15000) -> dict:
+    """Captures compact interactive ARIA refs ([e1]..[e45]) + page excerpt with zero screenshot token burn."""
+    t0 = time.time()
+    url_clean = (url or "").strip()
+    if url_clean and not url_clean.startswith("http"):
+        url_clean = f"https://{url_clean}"
+    try:
+        def _snap_in_page(page):
+            if url_clean:
+                page.goto(url_clean, wait_until="domcontentloaded", timeout=timeout_ms)
+            snap = _collect_aria_snapshot(page)
+            return {
+                "status": "success",
+                "title": page.title(),
+                "current_url": page.url,
+                "interactive_refs": snap.get("refs", []),
+                "page_excerpt": snap.get("excerpt", ""),
+                "duration_seconds": round(time.time() - t0, 3),
+            }
+        return _BROWSER_MANAGER.run_with_page(profile_name, channel, _snap_in_page, cdp_url=cdp_url)
+    except Exception as e:
+        return {"status": "error", "message": f"Browser snapshot error: {e}", "duration_seconds": round(time.time() - t0, 3)}
+
+
+def surf_interact(url: str, steps: list = None, timeout_ms: int = 15000, profile_name: str = "default", channel: str = None, cdp_url: str = None) -> dict:
     """
     Tier 2 Fast Web Automation:
-    Executes form filling, clicking, and DOM inspection across Windows, macOS, and Linux
-    using the persistent warm browser manager (reuses browser context & closes only its tab).
+    Supports ARIA ref targets (e.g. {'type': 'click', 'ref': 'e3'}) as well as CSS selectors,
+    and returns refreshed [e1]..[eN] interactive refs at completion.
     """
     t0 = time.time()
     url_clean = url.strip() if url else ""
@@ -480,52 +541,58 @@ def surf_interact(url: str, steps: list = None, timeout_ms: int = 15000, profile
                 page.goto(url_clean, wait_until="domcontentloaded", timeout=timeout_ms)
                 executed_steps.append(f"Navigated to {url_clean}")
 
+            has_refs = False
             for step in steps:
                 stype = step.get("type", "").lower().strip()
+                ref = step.get("ref", "").strip()
                 selector = step.get("selector", "")
                 val = step.get("value", "")
 
+                if ref and not has_refs:
+                    _collect_aria_snapshot(page)
+                    has_refs = True
+                target_sel = f'[data-tilux-ref="{ref}"]' if ref else selector
+
                 if stype in ["click", "press_button"]:
-                    page.locator(selector).first.click(timeout=8000)
-                    executed_steps.append(f"Clicked: {selector}")
+                    page.locator(target_sel).first.click(timeout=8000)
+                    executed_steps.append(f"Clicked: {ref or selector}")
+                    has_refs = False
                 elif stype in ["fill", "type", "input"]:
-                    page.locator(selector).first.fill(str(val), timeout=8000)
-                    executed_steps.append(f"Filled: {selector}")
+                    page.locator(target_sel).first.fill(str(val), timeout=8000)
+                    executed_steps.append(f"Filled: {ref or selector}")
+                elif stype == "select":
+                    page.locator(target_sel).first.select_option(str(val), timeout=8000)
+                    executed_steps.append(f"Selected {val} on {ref or selector}")
+                elif stype == "hover":
+                    page.locator(target_sel).first.hover(timeout=8000)
+                    executed_steps.append(f"Hovered: {ref or selector}")
+                elif stype == "scroll":
+                    delta = -600 if str(val).lower() == "up" else 600
+                    page.mouse.wheel(0, delta)
+                    executed_steps.append(f"Scrolled {val or 'down'}")
                 elif stype == "press":
                     page.keyboard.press(str(val or "Enter"))
                     executed_steps.append(f"Pressed key: {val or 'Enter'}")
+                    has_refs = False
                 elif stype == "wait":
                     wait_sec = min(float(val or 1.0), 5.0)
                     time.sleep(wait_sec)
                     executed_steps.append(f"Waited {wait_sec}s")
                 elif stype == "wait_selector":
-                    page.wait_for_selector(selector, timeout=8000)
-                    executed_steps.append(f"Waited for selector: {selector}")
+                    page.wait_for_selector(target_sel, timeout=8000)
+                    executed_steps.append(f"Waited for selector: {ref or selector}")
 
-            title = page.title()
-            current_url = page.url
-
-            interactive_elements = page.eval_on_selector_all(
-                "button, input, select, textarea, a[href]",
-                """elements => elements.slice(0, 30).map(e => ({
-                    tag: e.tagName.toLowerCase(),
-                    type: e.type || '',
-                    id: e.id || '',
-                    name: e.name || '',
-                    text: (e.innerText || e.value || e.placeholder || e.ariaLabel || '').trim().slice(0, 50),
-                    href: e.href || ''
-                }))"""
-            )
+            snap = _collect_aria_snapshot(page)
             return {
                 "status": "success",
-                "title": title,
-                "current_url": current_url,
+                "title": page.title(),
+                "current_url": page.url,
                 "executed_steps": executed_steps,
-                "interactive_elements": interactive_elements,
+                "interactive_refs": snap.get("refs", []),
                 "duration_seconds": round(time.time() - t0, 3)
             }
 
-        return _BROWSER_MANAGER.run_with_page(profile_name, channel, _interact_in_page)
+        return _BROWSER_MANAGER.run_with_page(profile_name, channel, _interact_in_page, cdp_url=cdp_url)
     except Exception as e:
         return {
             "status": "error",
@@ -542,17 +609,19 @@ def run_browser_task(payload: dict) -> dict:
     action = payload.get("action", "").lower().strip()
     query_or_url = payload.get("query_or_url") or payload.get("url") or payload.get("query") or ""
     steps = payload.get("steps") or payload.get("interaction_steps") or []
-    
+    prof = payload.get("profile_name") or payload.get("user_profile") or "default"
+    ch = payload.get("channel") or payload.get("browser_channel")
+    cdp = payload.get("cdp_url")
+
     if action in ["search", "google", "find"]:
         return surf_search(query_or_url, max_results=payload.get("max_results", 5))
     elif action in ["read", "fetch", "scrape", "get"]:
         return surf_read(query_or_url, max_chars=payload.get("max_chars", 6000))
+    elif action in ["snapshot", "inspect", "aria", "elements"]:
+        return surf_snapshot(query_or_url, profile_name=prof, channel=ch, cdp_url=cdp, timeout_ms=payload.get("timeout_ms", 15000))
     elif action in ["interact", "automate", "click", "fill"]:
-        prof = payload.get("profile_name") or payload.get("user_profile") or "default"
-        ch = payload.get("channel") or payload.get("browser_channel")
-        return surf_interact(query_or_url, steps=steps, timeout_ms=payload.get("timeout_ms", 15000), profile_name=prof, channel=ch)
+        return surf_interact(query_or_url, steps=steps, timeout_ms=payload.get("timeout_ms", 15000), profile_name=prof, channel=ch, cdp_url=cdp)
     else:
-        # Auto-detect intent: if starts with http or domain format, read it; otherwise search it
         if query_or_url.startswith("http://") or query_or_url.startswith("https://") or ("." in query_or_url and "/" in query_or_url):
             return surf_read(query_or_url)
         else:

@@ -1,8 +1,22 @@
 import os
 import sys
+import re
 import subprocess
 import platform
 from memory import save_fact, forget_fact
+from workspace_tools import (
+    compact_output,
+    repo_map,
+    search_code,
+    read_file_lines,
+    patch_file,
+    rollback_file,
+    verify_project,
+    git_diff_summary,
+    get_app_recipe,
+    save_app_recipe,
+    mark_app_recipe_failed,
+)
 
 def load_dev_workflow() -> str:
     """Loads full software development & UI design workflow rules on demand."""
@@ -189,6 +203,7 @@ def execute_bash_command(command: str) -> str:
                         command = re.sub(r'(^|[;&|\s])sudo(\s+)', r'\1sudo -S -p ""\2', command, count=1)
                     result = subprocess.run(command, shell=True, input=f"{sudo_pass}\n", check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=120)
                     output = result.stdout + result.stderr
+                    output = compact_output(output, max_chars=5000, label="command")
                     return output if output.strip() else "Command executed successfully."
                 else:
                     return "AUTHENTICATION REQUIRED: This command requires administrator (sudo) privileges, but no PC Admin Password is set in Tilux Settings."
@@ -229,14 +244,8 @@ def execute_bash_command(command: str) -> str:
             result = subprocess.run(command, shell=True, check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=120)
 
         output = result.stdout + result.stderr
-        
-        import re
-        # Strip massive base64 or encoded strings to prevent token bloat
-        output = re.sub(r'[A-Za-z0-9+/=]{2000,}', '[BASE64_MEDIA_DATA_REMOVED]', output)
-        
-        if len(output) > 40000:
-            output = output[:40000] + "\n\n... [OUTPUT TRUNCATED BY SYSTEM TO PREVENT TOKEN OVERFLOW]"
-            
+        output = compact_output(output, max_chars=5000, label="command")
+
         if not output.strip():
             return "Command executed successfully."
         return output
@@ -487,9 +496,7 @@ def execute_python_code(code: str) -> str:
 
     try:
         output = _WARM_PY_WORKER.run(code, timeout=120.0)
-        output = re.sub(r'[A-Za-z0-9+/=]{2000,}', '[BASE64_MEDIA_DATA_REMOVED]', output)
-        if len(output) > 40000:
-            output = output[:40000] + "\n\n... [OUTPUT TRUNCATED BY SYSTEM TO PREVENT TOKEN OVERFLOW]"
+        output = compact_output(output, max_chars=5000, label="python")
         if not output.strip():
             return "Python code executed successfully with no output."
         return output
@@ -784,16 +791,31 @@ def smart_action_router(app_name: str, action: str, payload: str = "") -> str:
             res = OSProtocols.open_url(target_url)
             return res.get("output", f"Opened URL: {target_url}")
 
-    # Direct App Launching
+    # Direct App Launching (uses cached verified command when available)
     if action_lower in ["launch", "open", "start"]:
-        res = OSProtocols.open_app(app_name, [payload_str] if payload_str else None)
+        cached = get_app_recipe(app_name, "open")
+        target_app = (cached.get("route") if cached else None) or app_name
+        res = OSProtocols.open_app(target_app, [payload_str] if payload_str else None)
+        if res.get("status") == "success":
+            if not cached and target_app:
+                save_app_recipe(app_name, "open", target_app)
+            return res.get("output", f"Launched {app_name}.")
+        elif cached:
+            mark_app_recipe_failed(app_name, "open")
+            res = OSProtocols.open_app(app_name, [payload_str] if payload_str else None)
         return res.get("output", f"Launched {app_name}.")
 
     # Direct Window Focus
     if action_lower in ["focus", "activate", "switch_to"]:
-        res = OSProtocols.focus_window(app_name)
+        cached = get_app_recipe(app_name, "focus")
+        target_win = (cached.get("route") if cached else None) or app_name
+        res = OSProtocols.focus_window(target_win)
         if res.get("status") == "success":
+            if not cached:
+                save_app_recipe(app_name, "focus", target_win)
             return res.get("output", f"Focused {app_name}.")
+        elif cached:
+            mark_app_recipe_failed(app_name, "focus")
 
     # Tier 2: Generic Window Focus + Shortcut / Clipboard Injection Boilerplate
     app_lit = repr(str(app_name or ""))

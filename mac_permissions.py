@@ -1,6 +1,24 @@
 import platform
 import subprocess
 
+def check_accessibility_permission() -> tuple:
+    """Quickly checks whether macOS Accessibility (Assistive Access) is granted without blocking."""
+    if platform.system() != "Darwin":
+        return True, "not_macos"
+    try:
+        res = subprocess.run(
+            ["osascript", "-l", "JavaScript", "-e",
+             'try { Application("System Events").applicationProcesses.length; "OK"; } catch (e) { String(e); }'],
+            capture_output=True, text=True, timeout=2.5
+        )
+        out = (res.stdout or res.stderr or "").strip()
+        if out == "OK":
+            return True, "granted"
+        return False, out or "Accessibility permission required in System Settings -> Privacy & Security -> Accessibility."
+    except Exception as ex:
+        return False, str(ex)
+
+
 def request_mac_permissions():
     """
     Automatically triggers the macOS permission popups (Accessibility, Screen Recording, Microphone)

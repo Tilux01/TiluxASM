@@ -78,18 +78,73 @@ except (ImportError, OSError) as imp_err:
     print(f"[WakeWord] Audio backend unavailable ({platform.system()}): {imp_err}")
 
 import re
+import difflib
 
 WAKE_REGEX = re.compile(
     r'\b('
     r'hello\s+tilux|'
-    r'tilux|tlox|tielux|tealux|'
-    r'(hey|hi|hello|ok|okay|yo|wake\s+up)\s+(tilux|tlox|deluxe|assistant|assistance|looks|locks|lux|lox|alex)|'
-    r'(to|two|too|the|til|till|tell|tea|tee|tie|ty|t|de|d)\s+(looks|locks|lux|lox|luke\'?s|alex|acts)|'
+    r'tilux|tlox|tielux|tealux|tilox|tulux|telux|tuluks|taluks|tiluks|tiluxa|'
+    r'(hey|hi|hello|ok|okay|yo|wake\s+up)\s+(tilux|tlox|tilox|tulux|telux|deluxe|assistant|assistants|assistance|assist|looks|locks|lux|lox|alex|lex|lucks|luxe)|'
+    r'(to|two|too|the|til|till|tell|tea|tee|tie|ty|t|de|d|day|tia)\s+(looks|locks|lux|lox|luke\'?s|alex|acts|lucks|luxe|lacks)|'
+    r'(t|tee|tea|tie)\s+(looks|locks|lux|lox|lucks)|'
     r'still\s+looks|'
-    r'they\s+tell\s+(looks|us)'
+    r'they\s+tell\s+(looks|us)|'
+    r'hello\s+assistance|hey\s+assistance'
     r')\b',
     re.IGNORECASE
 )
+
+# ---- Phonetic safety net -------------------------------------------------
+# Vosk's small English model spells "tilux" a dozen different ways depending
+# on mic distance, accent and speed. Instead of only trusting a fixed variant
+# list, every heard phrase is also reduced to a sound-alike key and scored
+# against the wake word. This is what makes a muffled or fast "tilux" land.
+_WAKE_TARGET_KEYS = ("tiluks",)   # phonetic key of "tilux" (x -> ks)
+_WAKE_TARGET_SKELETON = "tlks"     # consonant skeleton, accepts any vowel spelling
+_WAKE_MIN_RATIO = 0.70            # minimum similarity on the phonetic key
+_WAKE_MAX_PHRASE_CHARS = 12       # longer windows are never the wake word
+
+# Ordinary English words that sound close to the wake word but are never it.
+_FUZZY_STOPWORDS = {
+    "talks", "talk", "talked", "talking", "toll", "tolls", "tiles", "tile",
+    "tells", "tell", "tales", "tale", "dials", "dial", "toils", "tools",
+    "tool", "dollars", "dollar", "dealers", "dallas", "tulsa", "toilets",
+    "tulips", "tallest", "tilted", "deleted", "dilates", "talks", "alias",
+    "alex", "alexa", "deluxe", "looks", "locks", "look", "looked",
+}
+
+
+def _phonetic_key(text: str) -> str:
+    """Reduce a phrase to a sound-alike key tolerant of Vosk spelling errors."""
+    w = re.sub(r"[^a-z]", "", (text or "").lower())
+    if not w:
+        return ""
+    w = w.replace("ph", "f").replace("ck", "k").replace("qu", "kw")
+    w = w.replace("x", "ks")
+    w = re.sub(r"c(?=[eiy])", "s", w)
+    w = w.replace("c", "k")
+    w = w.replace("z", "s").replace("v", "f").replace("y", "i")
+    w = w.replace("th", "t").replace("sh", "s").replace("ch", "k")
+    w = w.replace("h", "")
+    w = re.sub(r"(.)\1+", r"\1", w)
+    return w
+
+
+def _skeleton(key: str) -> str:
+    """Consonant skeleton of a phonetic key (t-l-k-s for 'tilux')."""
+    return re.sub(r"[aeiou]", "", key or "")
+
+
+def _wake_ratio(phrase: str) -> float:
+    key = _phonetic_key(phrase)
+    if not key:
+        return 0.0
+    best = 0.0
+    for target in _WAKE_TARGET_KEYS:
+        ratio = difflib.SequenceMatcher(None, key, target).ratio()
+        if ratio > best:
+            best = ratio
+    return best
 
 class WakeWordEngine:
     def _locate_or_download_model(self) -> str:
@@ -158,27 +213,63 @@ class WakeWordEngine:
         self.q = queue.Queue()
         self.model_path = self._locate_or_download_model()
         self.active_keywords = [
+            # direct name + wake prefixes
+            "tilux", "tilox", "tlox", "tielux", "tealux", "tulux", "telux", "tuluks", "tiluks", "taluks",
             "hello tilux", "hey tilux", "hi tilux", "ok tilux", "okay tilux", "yo tilux",
-            "hey assistant", "hello assistant", "hi assistant", "ok assistant", "okay assistant",
-            "tilux", "tlox", "t lox", "t-lux", "t lux", "tielux", "tie lux", "tealux", "tee lux", "tea lux",
-            "de luxe", "d lux",
-            "to looks", "to locks", "to lux", "to lox",
-            "two looks", "two locks", "two lux",
-            "too looks", "too locks",
-            "the looks", "the locks", "the lux", "the lox", "the alex",
-            "til looks", "til locks", "til lux",
-            "still looks", "it's looks", "tell looks", "she looks", "it looks",
+            "hello assistance", "hey assistance", "hi assistance", "ok assistance", "okay assistance",
+            "assistance", "assistant", "hey assistant", "hello assistant", "hi assistant",
+            "ok assistant", "okay assistant",
+            # split spellings of the name
+            "t lox", "t-lux", "t lux", "t lucks", "t looks", "t locks", "t luxe",
+            "tie lux", "tee lux", "tea lux", "tie lox", "tea lox",
+            "de luxe", "d lux", "the luxe", "dulux", "de lux",
+            # Vosk mishearing bridges
+            "to looks", "to locks", "to lux", "to lox", "to lucks", "to luxe",
+            "two looks", "two locks", "two lux", "two lox", "two lucks",
+            "too looks", "too locks", "too lux", "too lox",
+            "the looks", "the locks", "the lux", "the lox", "the alex", "the lucks", "the luxe",
+            "til looks", "til locks", "til lux", "til lox",
+            "still looks", "it's looks", "tell looks", "it looks",
             "tie looks", "he looks", "haiti looks", "haiti locks", "tie locks",
             "they tell looks", "they tell us",
-            "tea locks", "tee locks", "tea looks", "tee looks",
-            "ty looks", "till acts",
-            "hey deluxe", "hi deluxe", "hello deluxe",
-            "hey looks", "hey locks", "hey lux"
+            "tea locks", "tee locks", "tea looks", "tee looks", "tea lucks", "tee lucks",
+            "ty looks", "till acts", "till looks", "till locks", "till lux",
+            "hey deluxe", "hi deluxe", "hello deluxe", "hey dulux", "hey the lux",
+            "hey looks", "hey locks", "hey lux", "hey lox", "hey lucks",
+            "okay looks", "okay lux", "ok looks", "ok lux",
+            "telly looks", "telly lux", "tilly looks", "tilly lux", "tilley looks",
+            "d looks", "dee looks", "dee lux", "dee locks",
+            "t luks", "t look", "t lex", "t lax", "t lix",
         ]
 
     def check_trigger(self, text: str) -> bool:
         is_trig, _ = self.extract_trigger_and_trailing(text)
         return is_trig
+
+    def _fuzzy_match_end(self, clean: str) -> int:
+        """Return the end index of a sound-alike wake word span, or -1."""
+        if "t" not in clean:
+            return -1  # every wake variant starts with a t sound
+        words = [(m.group(0), m.start(), m.end()) for m in re.finditer(r"[a-z']+", clean)]
+        if not words:
+            return -1
+        # 2-word windows first: Vosk often splits "tilux" into two tokens
+        for size in (2, 1):
+            for i in range(0, len(words) - size + 1):
+                window = words[i:i + size]
+                bare = [w[0].strip("'") for w in window]
+                if any(w in _FUZZY_STOPWORDS for w in bare):
+                    continue
+                phrase = " ".join(bare)
+                if len(phrase) < 3 or len(phrase) > _WAKE_MAX_PHRASE_CHARS:
+                    continue
+                skel = _skeleton(_phonetic_key(phrase))
+                if "l" not in skel or not skel.startswith("t"):
+                    continue
+                # exact consonant skeleton (tulix, tullox, tolaks) or close sound-alike
+                if skel == _WAKE_TARGET_SKELETON or _wake_ratio(phrase) >= _WAKE_MIN_RATIO:
+                    return window[-1][2]
+        return -1
 
     def extract_trigger_and_trailing(self, text: str):
         if not text:
@@ -197,6 +288,13 @@ class WakeWordEngine:
                 if not any(c.isalnum() for c in trailing):
                     trailing = ""
                 return True, trailing
+        # Phonetic safety net for mishearings no variant list can predict
+        end_idx = self._fuzzy_match_end(clean)
+        if end_idx > 0:
+            trailing = clean[end_idx:].strip(" ,.:;-")
+            if not any(c.isalnum() for c in trailing):
+                trailing = ""
+            return True, trailing
         return False, ""
 
     def pause(self):

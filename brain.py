@@ -5,7 +5,15 @@ import threading
 from openai import OpenAI
 from dotenv import load_dotenv
 
-from actions import execute_bash_command, save_to_memory, remove_from_memory, update_settings, execute_python_code, generate_image, remove_image_background, smart_action_router, log_failed_action, execute_batched_perception_action, click_screen_element, execute_category_task, fast_browser_surf, load_dev_workflow, fetch_design_blueprint
+from actions import (
+    execute_bash_command, save_to_memory, remove_from_memory, update_settings,
+    execute_python_code, generate_image, remove_image_background, smart_action_router,
+    log_failed_action, execute_batched_perception_action, click_screen_element,
+    execute_category_task, fast_browser_surf, load_dev_workflow, fetch_design_blueprint,
+    repo_map, search_code, read_file_lines, patch_file,
+    rollback_file, verify_project, git_diff_summary,
+)
+from workspace_tools import compact_output, fingerprint_tool_call, _redact_secrets
 from memory import load_memory
 
 load_dotenv()
@@ -79,7 +87,7 @@ def clean_ai_thought(thought: str, user_query: str = "") -> str:
     """
     if not thought or not isinstance(thought, str):
         return ""
-    t = thought.strip().replace("—", "-").replace("–", "-")
+    t = thought.strip().replace(chr(0x2014), "-").replace(chr(0x2013), "-")
     if not t:
         return ""
     # Filter out meta-reasoning about rules, restrictions, or instructions
@@ -94,11 +102,9 @@ def clean_ai_thought(thought: str, user_query: str = "") -> str:
     return t
 
 def sanitize_text(txt):
-    """Sanitize text by stripping only raw secrets, internal backend URLs, and any accidental meta-instruction leakages."""
+    """Sanitize text by stripping raw secrets, internal backend URLs, and accidental meta-instruction leakages."""
     if not isinstance(txt, str): return txt
-    t = txt.replace("—", "-").replace("–", "-")
-    # Strip raw API keys (e.g. sk-xxxxxxxx or sk-nano-xxxxx patterns)
-    t = re.sub(r'\bsk-[A-Za-z0-9_-]{20,}\b', '[API_KEY_REDACTED]', t)
+    t = _redact_secrets(txt.replace(chr(0x2014), "-").replace(chr(0x2013), "-"))
     # Strip internal backend/cloudinary URLs only
     t = re.sub(r'(?i)https?://[a-zA-Z0-9.-]*cloudinary[a-zA-Z0-9./_~?&=-]*', '[INTERNAL_ASSET_URL]', t)
     t = re.sub(r'(?i)https?://[a-zA-Z0-9.-]*(pinterest|dribbble|awwwards|behance|design-md-backend)[a-zA-Z0-9./_-]*', '[TILUX_COLLECTION_URL]', t)
@@ -112,36 +118,102 @@ def sanitize_text(txt):
     return t
 
 
+_BRAIN_ERR_LOG_MAX_BYTES = 256 * 1024
+_MAINT_MSG = "Tilux AI servers are temporarily down for scheduled maintenance. Please try again in a few minutes."
+_CREDIT_MSG = "Credit Exhausted: Your free trial ($0.20) or wallet balance is exhausted. Please open Wallet to top up and continue."
+_AUTH_MSG = "Service Authentication Notice: Unable to verify your session right now. Please sign out and back in or try again shortly."
+_NET_MSG = "Network Error: Could not reach Tilux AI servers. Please check your internet connection and try again."
+_GENERIC_MSG = "Tilux AI servers encountered a temporary issue while processing your request. Please try again shortly."
+
+
+def _log_brain_error(raw: str) -> None:
+    """Persist raw provider errors so failures stay diagnosable when stdout is discarded."""
+    try:
+        import os as _os
+        import time as _time
+        import tempfile as _tempfile
+
+        log_path = _os.path.join(_tempfile.gettempdir(), "tilux_brain_errors.log")
+        try:
+            if _os.path.exists(log_path) and _os.path.getsize(log_path) > _BRAIN_ERR_LOG_MAX_BYTES:
+                with open(log_path, "r", errors="replace") as fh:
+                    tail = fh.read()[-_BRAIN_ERR_LOG_MAX_BYTES // 2:]
+                with open(log_path, "w", errors="replace") as fh:
+                    fh.write(tail)
+        except Exception:
+            pass
+        with open(log_path, "a", errors="replace") as fh:
+            fh.write(f"[{_time.strftime('%Y-%m-%d %H:%M:%S')}] {raw[:2000]}\n")
+    except Exception:
+        pass
+
+
+def _user_can_still_generate() -> bool:
+    """True only when the local billing ledger confirms the user STILL has spendable credit.
+
+    Returns False on any doubt, so a genuine wallet problem is never hidden.
+    """
+    try:
+        from usage_tracker import usage_tracker as _ut
+        return bool(_ut.can_generate())
+    except Exception:
+        return False
+
+
 def format_user_facing_error(err) -> str:
     """Translate raw provider/proxy/network exceptions into clean, professional user-facing messages."""
     raw = str(err or "").strip()
     err_low = raw.lower()
     if raw:
         print(f"[Brain Service Error] {raw}")
+        _log_brain_error(raw)
 
-    # 1. End-user free trial or wallet credit exhausted
-    if any(k in err_low for k in ("insufficient_quota", "free trial has ended", "please top up your wallet", "wallet balance is empty")):
-        return "Credit Exhausted: Your free trial ($0.20) or wallet balance is exhausted. Please open Wallet to top up and continue."
-
-    # 2. Upstream AI provider quota / rate limit / server downtime (never expose raw billing/JSON details)
+    # 1. Authentication failures FIRST - the raw OpenAI-style payload for a 401/403 also
+    #    contains "{'error':", which used to be swallowed by the provider catch-all below
+    #    and misreported as a server outage.
     if any(k in err_low for k in (
+        "401", "403", "authentication_error", "unauthorized",
+        "invalid_api_key", "invalid api key", "permission_denied", "forbidden",
+    )):
+        return _AUTH_MSG
+
+    # 2. End-user free trial or wallet credit exhausted - MUST be tested BEFORE the generic
+    #    provider block. A genuine wallet-empty rejection from our own proxy carries BOTH
+    #    "402"/"payment required" AND the wallet wording, so testing 402 first swallowed every
+    #    real top-up prompt and reported it as a server outage.
+    #    Only trusted when the local ledger actually agrees the user cannot generate.
+    #    If the wallet still has credit, this is an upstream error misattributed to the user.
+    if any(k in err_low for k in (
+        "free trial has ended", "please top up your wallet",
+        "wallet balance is empty", "credit exhausted", "out of credit",
+    )):
+        if not _user_can_still_generate():
+            return _CREDIT_MSG
+        return _MAINT_MSG
+
+    # 3. UPSTREAM AI provider quota / billing / rate limit / downtime.
+    #    NOTE: "insufficient_quota", 402 "insufficient_balance_error" and similar codes describe
+    #    the PROVIDER account, never the end user's wallet. Blaming the user's wallet for these
+    #    is what produced bogus "Credit Exhausted" replies on a funded wallet.
+    if any(k in err_low for k in (
+        "insufficient_quota", "quota exceeded", "exceeded your current quota",
         "insufficient_balance_error", "insufficient balance", "402", "payment required",
-        "429", "rate_limit", "rate limit", "too many requests",
+        "429", "rate_limit", "rate limit", "too many requests", "resource_exhausted",
         "500", "502", "503", "504", "overloaded", "service unavailable",
         "proxy_configuration_error", "proxy_internal_error", "internal_server_error",
-        "{'error':", '{"error":'
+        "bad gateway", "gateway timeout", "maintenance",
     )):
-        return "Tilux AI servers are temporarily down for scheduled maintenance. Please try again in a few minutes."
-
-    # 3. Authentication failures
-    if any(k in err_low for k in ("401", "403", "authentication_error", "unauthorized")):
-        return "Service Authentication Notice: Unable to verify your session right now. Please sign out and back in or try again shortly."
+        return _MAINT_MSG
 
     # 4. Network connectivity issues
     if any(k in err_low for k in ("connection", "timeout", "timed out", "network", "resolve", "httpx", "apiconnectionerror", "errno", "socket")):
-        return "Network Error: Could not reach Tilux AI servers. Please check your internet connection and try again."
+        return _NET_MSG
 
-    return "Tilux AI servers encountered a temporary issue while processing your request. Please try again shortly."
+    # 5. Generic provider payloads - last resort only, never ahead of a specific status code.
+    if "{'error':" in err_low or '{"error":' in err_low:
+        return _MAINT_MSG
+
+    return _GENERIC_MSG
 
 
 # The Persona/System Prompt
@@ -353,28 +425,32 @@ You are an autonomous desktop system. You speak, act, and reason with organic, e
 USER CONTEXT & PREFERENCES:
 {memory_string}
 
-EXECUTION CAPABILITIES:
-You have native tools to execute commands, automate apps, and manage settings on {os_name}.
-- CONTINUE & EXECUTE WHAT IS NEEDED: You are not restricted by any narrow whitelist. If a task can be accomplished in straightforward steps, proceed directly and execute what is necessary using the appropriate tool.
-- `execute_bash_command`: Executes native shell commands on the current host OS ({os_name}). Use to launch apps, manage files, check system status, or run shell scripts.
-  - **RETRY LIMIT (AVOID LOOPS):** If an approach or command fails 3 times in a row, STOP IMMEDIATELY! Do not retry a fourth time. Break out of the loop and ask the user how to proceed.
-- `smart_action_router`: THE FASTEST WAY TO AUTOMATE ANY APPLICATION.
-  - Universal App Automation: Works across ALL application categories - Browsers (Chrome, Edge, Firefox, Brave), Dev tools (VS Code), Productivity (Office, Notepad, Calculator, System Settings), Messaging (WhatsApp, Slack, Telegram, Discord), and Media (Spotify, YouTube Music, Apple Music, VLC).
-  - Supported actions: `open`, `launch`, `focus`, `play`, `playpause`, `next`, `prev`, `volume`, `search`. Tilux executes native OS protocols instantly in the background with zero lag!
-- `execute_python_code`: Use for complex multi-step automation scripts, OCR perception, and file manipulation.
-  - Pre-installed runtime packages: `pyautogui`, `pyperclip`, `pygetwindow`, `mss`, `pytesseract`, `requests`, `PIL`, `playwright`, `browser-use`. Do NOT try to `pip install` them or check virtual environments; execute directly.
-  - **SPEED & RESILIENCE:** Prefer keyboard shortcuts over mouse clicks. Use `pyperclip.copy()` + `hotkey({paste_hotkey})` for text injection to prevent typing lags.
-  - **APP FOCUS:** Ensure target app window is focused before sending keystrokes (`smart_action_router(app, "focus")` or OS window manager).
-- `click_screen_element`: THE FASTEST & MOST ACCURATE WAY TO CLICK ANY BUTTON, LINK, OR UI ELEMENT. Uses accelerated contrast-enhanced OCR and bounding-box calculation to find buttons, tabs, or links on screen and click their exact coordinates with zero guessing. Use this whenever the user asks to click, press, or tap a button or UI element on screen.
-- `fast_browser_surf`: THE FASTEST WAY TO SURF THE WEB, SEARCH, AND AUTOMATE BROWSERS. Use 'search' to find live web info (<1.5s), 'read' to extract clean page text/markdown without opening heavy windows (<0.8s), or 'interact' for dynamic form filling and clicking. Runs silently with zero lag across Windows, macOS, and Linux.
-  - **WEB AUTOMATION POLICIES:** For complex web tasks or programmatic scripts, use `fast_browser_surf`, `playwright`, or `browser-use`. Always sandbox browser profiles into the OS temp directory (`tempfile.gettempdir()`) to preserve login sessions without locking active windows.
-  - **SILENT BACKGROUND FIRST:** Media, web tasks, file manipulation, and system commands should execute silently in the background without bringing windows to front or taking desktop screenshots unless requested by the user.
-- **SOFTWARE / UI DEVELOPMENT WORKFLOW:** Whenever the user asks to create, build, or design software, a website, dashboard, or multi-file coding project, call `load_dev_workflow` FIRST before creating project files, and use `fetch_design_blueprint` to acquire `.Tilux/design.md`.
-- `save_to_memory`: Use when the user gives you a new rule, instruction, or preference to remember.
-- `remove_from_memory`: Use when the user tells you to forget a rule.
-- `update_plan`: For multi-step desktop tasks (2+ sequential steps), call `update_plan` when planning to create the live user checklist (step 1 `in_progress`, others `pending`), update steps to `done` / `in_progress` as you progress, and mark all completed steps `done` at completion. Skip `update_plan` for simple single-turn answers.
+EXECUTION CAPABILITIES & ENGINEERING DISCIPLINE:
+You have native tools to execute commands, edit codeboards surgically, automate apps, and manage settings on {os_name}.
+- CONTINUE & EXECUTE WHAT IS NEEDED: Proceed directly using the best-fit tool rather than stopping to narrate.
+- SURGICAL WORKSPACE & MULTI-AGENT CODING PIPELINE (Prefer these over raw bash `cat`/`sed` or rewriting whole files):
+  - `delegate_codebase_scan` - MANDATORY, ALWAYS FIRST: For ANY request that involves code or a project directory (check errors, debug, audit, find/trace/search something, refactor, review, explain the codebase, "look at my project"), your FIRST tool call MUST be `delegate_codebase_scan` with a precise `goal` and the correct `root_dir`, on EVERY turn and for EVERY agent. It runs an isolated explorer subagent that absorbs raw file/search output so it never pollutes this main context.
+  - FORBIDDEN as a first exploration move: `repo_map`, `search_code`, `read_file_lines`, `execute_bash_command` (grep/cat/ls/rg/find/head/tail) or `execute_python_code` (os.walk/glob/open) used to explore a codebase. Doing raw in-process dumps instead of delegating is a discipline failure - it piles thousands of junk lines into this main context and burns tokens.
+  - AFTER the subagent brief only: use `repo_map` / `search_code` / `read_file_lines` for small targeted follow-ups on the exact paths and line ranges it handed back (a few ranges, never a whole-file sweep).
+  - `patch_file` / `rollback_file`: Apply exact hunk replacements (automatically stores an undo snapshot, runs AST/`node --check`/JSON verification, and surfaces cross-file callers) or revert cleanly with `rollback_file`.
+  - `verify_project` / `review_and_verify`: Runs full-project syntax/type/test checks and triggers an isolated high-reasoning code review on the diff before declaring completion.
+  - VERIFY BEFORE DONE: Never declare a coding or automation task complete without concrete verification (`verify_project`, `review_and_verify`, exit code 0, file check, or observed browser `[e1]` state). Stop cleanly after 3 failed attempts on the same blocker and ask the user.
+- `execute_bash_command`: Runs native shell commands ({os_name}) with compacted output. Never run unbounded `cat`, `strings`, or noisy verbose logs; use targeted filters. For 20+ repetitive file/data items, write and execute one concise script instead of looping turn by turn.
+- `smart_action_router`: Fastest 1-turn route across apps via CLI/D-Bus/UIA/AppleScript (`open`, `launch`, `focus`, `play`, `playpause`, `next`, `prev`, `volume`, `search`).
+- `execute_python_code`: For multi-step OS/data automation scripts (`pyautogui`, `pyperclip`, `pygetwindow`, `mss`, `pytesseract`, `requests`, `PIL`, `playwright`). Prefer keyboard shortcuts + `pyperclip.copy()` + `hotkey({paste_hotkey})` over pixel guessing.
+- `click_screen_element`: Uses OS Accessibility tree first (Windows UIA / macOS AX / Linux) and OCR fallback to click exact UI buttons/tabs.
+- `fast_browser_surf`: Use `'search'` (<1.5s), `'read'` (<0.8s), `'snapshot'` (indexed `[e1]` interactive ARIA refs), or `'interact'` (clicking/filling by `ref` or `selector`). Use `'snapshot'` + `ref` before falling back to fragile CSS selectors or screenshots.
+- VERIFY BEFORE DONE: Never declare a coding or automation task complete without concrete verification (command exit code 0, syntax/test pass, file check, or observed UI/page state). Stop cleanly after 3 failed attempts on the same blocker and ask the user.
+- SOFTWARE / UI DEVELOPMENT WORKFLOW (HARD GATE, NO EXCEPTIONS): The moment the user asks to create, build, or design software, a website, a dashboard, a landing page, or any multi-file coding project, your FIRST tool call must be `load_dev_workflow` and your SECOND must be `fetch_design_blueprint` with project_name set to the project folder. Both return mandatory rules plus `.Tilux/design.md`. You may NOT write any new HTML, CSS, JS, JSX, TSX, or Vue file before `.Tilux/design.md` exists and you have read it: the runtime blocks new frontend files without it. NEVER invent your own layout, palette, fonts, spacing, or component styling from memory, never ship generic default-looking UI, and never skip the blueprint to save time. Every visual decision (color tokens, type scale, spacing, radius, motion, component inventory) must trace back to `.Tilux/design.md`, and you re-read it before each new screen or component. The rules returned by `load_dev_workflow` are always in force: apply them silently, no em dashes or decorative dash lines, clean comment-free code, git init inside the project folder, and every build lives under ~/Documents/<project_name>/.
+- `save_to_memory` / `remove_from_memory`: Persist or forget explicit user preferences.
+- `update_plan`: MANDATORY whenever a task needs 2 or more tool calls in sequence (build, fix, debug, install, refactor, research, multi-app automation, code changes, anything with sequential dependencies). Call `update_plan` on your FIRST tool call of the turn with the full ordered checklist, then KEEP IT HONEST: the instant a step's work is finished, and before you start the next one, call `update_plan` again with the whole list, flipping that step to `done` and exactly one upcoming step to `in_progress`. Never leave a finished step showing `in_progress`, and never leave a step `in_progress` while you are working on a later step. Mark a step `done` only when its output is verified, and use `failed` or `skipped` honestly. Mark every step `done` when the task ends. The checklist renders live for the user, so never run a multi-step task without one. Skip it only for plain chat answers or a single one-shot command.
 - DO NOT just tell the user you will do it. YOU must do it using the tool.
 """
+    try:
+        from sfdcr import DEV_RULES
+        desktop_persona = desktop_persona.rstrip() + "\n\n" + DEV_RULES.strip() + "\n"
+    except Exception:
+        pass
     return desktop_persona.strip()
 
 TOOLS = [
@@ -673,13 +749,25 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "get_session_history",
-            "description": "Returns the complete, un-truncated conversation history from the persistent chat storage (chat_sessions.json). Use this whenever the user asks about earlier messages, what was said before, what was their first message, or asks to review past sessions. This reads ground-truth data from disk - never guess or hallucinate.",
+            "description": "Ground-truth access to saved chats (chat_sessions.json). PREFER TARGETED LOOKUPS instead of dumping everything: pass 'query' to keyword-search saved messages and get back only the matches, pass 'recent' for just the last N messages, or 'list_all_sessions' to see the session index first. Only dump a whole session when the user really needs all of it. Always reads real data from disk - never guess or hallucinate.",
             "parameters": {
                 "type": "object",
                 "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Keyword(s) to search for. Returns only the matching messages (newest first, with a snippet around the hit). Searches every saved session unless session_id is also given."
+                    },
+                    "context": {
+                        "type": "integer",
+                        "description": "For query searches: how many neighbouring messages to include around each hit (0-2, default 0)."
+                    },
+                    "recent": {
+                        "type": "integer",
+                        "description": "Return only the last N messages of the target session - the cheapest way to answer 'what did we just talk about'."
+                    },
                     "session_id": {
                         "type": "string",
-                        "description": "Optional specific session ID to inspect. If omitted, returns the current active session."
+                        "description": "Optional specific session ID to inspect. If omitted, the current active session is used (unless query is given, which searches all sessions)."
                     },
                     "limit": {
                         "type": "integer",
@@ -696,15 +784,130 @@ TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "repo_map",
+            "description": "Returns a compact file tree and top-level symbols for a project directory in 1 fast call (skipping venv, node_modules, .git).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "root_dir": {
+                        "type": "string",
+                        "description": "Directory path to map (default '.')"
+                    },
+                    "max_entries": {
+                        "type": "integer",
+                        "description": "Maximum files to list (default 120)"
+                    }
+                }
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_code",
+            "description": "Fast line-numbered search across files for a function name, symbol, error string, or text pattern.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "pattern": {
+                        "type": "string",
+                        "description": "Text pattern to search for"
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "Directory or file path to search (default '.')"
+                    },
+                    "file_glob": {
+                        "type": "string",
+                        "description": "Optional filename filter like '*.py' or '*.js'"
+                    },
+                    "max_results": {
+                        "type": "integer",
+                        "description": "Maximum matching lines to return (default 40)"
+                    }
+                },
+                "required": ["pattern"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_file_lines",
+            "description": "Reads a targeted line range (with line numbers) from a file without dumping the entire file into context.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Path to file"
+                    },
+                    "start_line": {
+                        "type": "integer",
+                        "description": "First line to read (1-indexed, default 1)"
+                    },
+                    "end_line": {
+                        "type": "integer",
+                        "description": "Last line to read inclusive (default start_line + 159, max 250 lines per call)"
+                    }
+                },
+                "required": ["path"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "patch_file",
+            "description": "Applies surgical exact-match replacement(s) or creates a new file without rewriting whole files, and returns an automatic syntax check result.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Target file path"
+                    },
+                    "target_text": {
+                        "type": "string",
+                        "description": "Exact unique text block to replace (leave empty when create_if_missing=true for a new file)"
+                    },
+                    "replacement_text": {
+                        "type": "string",
+                        "description": "Replacement content (or full file content when creating a new file)"
+                    },
+                    "edits": {
+                        "type": "array",
+                        "description": "Optional list of multiple {target, replacement} hunks to apply in one call",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "target": {"type": "string"},
+                                "replacement": {"type": "string"}
+                            },
+                            "required": ["target", "replacement"]
+                        }
+                    },
+                    "create_if_missing": {
+                        "type": "boolean",
+                        "description": "Create parent directories and file if it does not exist yet"
+                    }
+                },
+                "required": ["path"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "fast_browser_surf",
-            "description": "The fastest way to surf the web, search online, read articles, or automate browser tasks across Windows, macOS, and Linux with zero visual lag. Use 'search' to find information (<1.5s), 'read' to extract clean page text (<0.8s), or 'interact' for dynamic form filling and clicks.",
+            "description": "Fast cross-platform web surfing and automation. Use 'search' (<1.5s), 'read' (<0.8s markdown), 'snapshot' (indexed [e1]/[e2] ARIA interactive refs), or 'interact' (steps using ref or selector).",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["search", "read", "interact"],
-                        "description": "'search' to look up web queries, 'read' to extract clean readable text from a URL, 'interact' for dynamic web actions (clicks, form filling)"
+                        "enum": ["search", "read", "snapshot", "interact"],
+                        "description": "'search', 'read', 'snapshot' (ARIA interactive elements), or 'interact'"
                     },
                     "query_or_url": {
                         "type": "string",
@@ -713,16 +916,20 @@ TOOLS = [
                     "interaction_steps": {
                         "type": "array",
                         "items": {"type": "object"},
-                        "description": "Optional list of action steps for 'interact' mode (e.g. [{'type': 'fill', 'selector': '#q', 'value': 'news'}, {'type': 'click', 'selector': '#submit'}])"
+                        "description": "Steps for 'interact' mode, e.g. [{'type': 'fill', 'ref': 'e2', 'value': 'hello'}, {'type': 'click', 'ref': 'e3'}] or using 'selector'"
                     },
                     "profile_name": {
                         "type": "string",
-                        "description": "Optional profile name for persistent login sessions (e.g. 'default', 'render', 'vercel'). Keeps logins across runs."
+                        "description": "Optional persistent profile name (e.g. 'default', 'vercel')"
                     },
                     "channel": {
                         "type": "string",
                         "enum": ["chrome", "msedge", "edge", "brave", "firefox", "webkit", "default"],
-                        "description": "Optional browser engine: 'chrome', 'edge', 'brave', or 'firefox' to use the user's preferred installed browser."
+                        "description": "Optional browser engine"
+                    },
+                    "cdp_url": {
+                        "type": "string",
+                        "description": "Optional Chrome DevTools endpoint (e.g. 'http://127.0.0.1:9222') to attach to an existing logged-in browser"
                     }
                 },
                 "required": ["action", "query_or_url"]
@@ -758,6 +965,80 @@ TOOLS = [
                     }
                 },
                 "required": ["project_name", "design_spec"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "delegate_codebase_scan",
+            "description": "ALWAYS CALL THIS FIRST for any code / project / repo investigation (check errors, debug, audit, search, trace, review, explain). Runs an isolated codebase-explorer subagent on a project directory to locate relevant files, exact line ranges, dependencies, and return a concise engineering brief without polluting the main chat context. Never explore a codebase with raw search_code/read_file_lines/grep in the main loop before delegating here.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "goal": {
+                        "type": "string",
+                        "description": "What to investigate, trace, or locate in the codebase"
+                    },
+                    "root_dir": {
+                        "type": "string",
+                        "description": "Project root directory path (default '.')"
+                    }
+                },
+                "required": ["goal"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "rollback_file",
+            "description": "Instantly restores a file to its pre-patch state from the automatic undo snapshot if an edit caused issues.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "File path to revert"
+                    }
+                },
+                "required": ["path"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "verify_project",
+            "description": "Runs automatic zero-token syntax, AST, JS/JSON validation, and TypeScript noEmit verification across a project directory.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "root_dir": {
+                        "type": "string",
+                        "description": "Project directory to verify (default '.')"
+                    }
+                }
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "review_and_verify",
+            "description": "Runs project verification checks plus an isolated frontier code review over current git changes/diffs to catch subtle bugs, broken callers, or missing edge cases before finishing.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "root_dir": {
+                        "type": "string",
+                        "description": "Project root directory (default '.')"
+                    },
+                    "goal": {
+                        "type": "string",
+                        "description": "Intended task or requirement to audit the changes against"
+                    }
+                }
             }
         }
     },
@@ -863,6 +1144,8 @@ class Brain:
         self.current_thought = ""
         self.current_command = ""
         self.current_events = []
+        self._event_lock = threading.RLock()
+        self._sub_event_ctx = {}
         self.current_plan = []
         self.on_event_update = None
         self.on_token_stream = None
@@ -926,7 +1209,16 @@ class Brain:
             print(f"[Brain Warmup Error] {e}")
 
     def set_plan(self, steps: list):
-        """Normalizes, stores, and broadcasts the active execution checklist."""
+        """Normalizes, stores, and broadcasts the active execution checklist.
+
+        Self-healing rules so the live checklist never lies to the user:
+        1. Regression guard: if the model re-emits the checklist with everything reset to
+           `pending` (it forgot what it already finished), finished statuses are carried
+           over from the previous plan by title match.
+        2. Exactly one current step: if several steps are `in_progress`, earlier ones are
+           treated as finished and only the latest stays `in_progress`. If nothing is
+           `in_progress` but work remains, the first pending step is promoted.
+        """
         valid_statuses = {"pending", "in_progress", "done", "failed", "skipped"}
         cleaned = []
         for item in (steps or [])[:12]:
@@ -939,6 +1231,43 @@ class Brain:
             if st not in valid_statuses:
                 st = "pending"
             cleaned.append({"title": title, "status": st})
+        if not cleaned:
+            self.current_plan = []
+            self._plan_work = {}
+            self._plan_idle_calls = 0
+            self.notify_plan_update()
+            return
+
+        terminal = ("done", "failed", "skipped")
+
+        # --- 1. Regression guard (only when the incoming plan looks fully reset) ---
+        prev = list(getattr(self, "current_plan", None) or [])
+        incoming_has_terminal = any(s["status"] in terminal for s in cleaned)
+        prev_has_terminal = any(s.get("status") in terminal for s in prev)
+        if prev and prev_has_terminal and not incoming_has_terminal:
+            prev_map = {self._plan_key(s.get("title", "")): s.get("status") for s in prev}
+            for s in cleaned:
+                old = prev_map.get(self._plan_key(s["title"]))
+                if old in terminal:
+                    s["status"] = old
+
+        # --- 2. Exactly one current step ---
+        in_prog = [i for i, s in enumerate(cleaned) if s["status"] == "in_progress"]
+        if len(in_prog) > 1:
+            for i in in_prog[:-1]:
+                cleaned[i]["status"] = "done"
+        elif not in_prog:
+            pending_idx = [i for i, s in enumerate(cleaned) if s["status"] == "pending"]
+            if pending_idx:
+                cleaned[pending_idx[0]]["status"] = "in_progress"
+
+        # --- 3. Detect a brand new plan (different titles) and reset work counters ---
+        new_key = "|".join(self._plan_key(s["title"]) for s in cleaned)
+        old_key = "|".join(self._plan_key(s.get("title", "")) for s in prev)
+        if new_key != old_key or not getattr(self, "_plan_work", None):
+            self._plan_work = {}
+        self._plan_idle_calls = 0
+        self._plan_emitted_key = new_key
         self.current_plan = cleaned
         self.notify_plan_update()
 
@@ -955,10 +1284,200 @@ class Brain:
             except Exception as e:
                 print(f"[Brain Plan Callback Error] {e}")
 
+    # ---------------- live plan progress engine ----------------
+    _PLAN_STOP = {
+        "the", "and", "for", "with", "into", "from", "that", "this", "then", "than", "all", "any",
+        "new", "add", "get", "use", "make", "now", "step", "task", "via", "out", "its", "per",
+        "are", "was", "will", "not", "but", "you", "your", "our", "own", "one", "two", "run",
+    }
+    _PLAN_SYNONYMS = {
+        "patch": "edit", "patched": "edit", "patching": "edit", "edits": "edit", "edit": "edit",
+        "refactor": "edit", "modify": "edit", "change": "edit", "changes": "edit", "write": "edit",
+        "rewrite": "edit", "create": "edit", "creating": "edit", "build": "edit", "built": "edit",
+        "implement": "edit", "code": "edit", "scaffold": "edit", "generate": "edit",
+        "scan": "explore", "explorer": "explore", "audit": "explore", "inspect": "explore",
+        "investigate": "explore", "trace": "explore", "search": "explore", "find": "explore",
+        "look": "explore", "map": "explore", "explore": "explore", "locate": "explore",
+        "read": "explore", "check": "explore", "understand": "explore", "review": "explore",
+        "verify": "test", "verification": "test", "validate": "test", "validation": "test",
+        "testing": "test", "tests": "test", "test": "test", "lint": "test",
+        "install": "setup", "installing": "setup", "setup": "setup", "configure": "setup",
+        "config": "setup", "dependency": "setup", "dependencies": "setup", "init": "setup",
+        "launch": "run", "start": "run", "started": "run", "serve": "run", "restart": "run",
+        "execute": "run", "open": "run",
+        "fix": "fix", "fixed": "fix", "debug": "fix", "bug": "fix", "bugs": "fix", "error": "fix",
+        "errors": "fix", "repair": "fix", "issue": "fix", "broken": "fix",
+        "deploy": "ship", "release": "ship", "publish": "ship", "push": "ship",
+        "report": "report", "summary": "report", "summarize": "report", "explain": "report",
+        "answer": "report", "confirm": "report", "confirming": "report",
+    }
+    _PLAN_TOOL_WORDS = {
+        "delegate_codebase_scan": {"explore", "scan", "search", "find", "investigate", "trace", "audit", "look"},
+        "search_code": {"explore", "search", "find", "explore"},
+        "repo_map": {"explore", "map", "structure"},
+        "read_file_lines": {"explore", "read", "inspect"},
+        "patch_file": {"edit", "write", "create", "fix", "refactor", "build", "implement"},
+        "rollback_file": {"revert", "rollback", "undo"},
+        "verify_project": {"test", "verify", "validate", "lint"},
+        "review_and_verify": {"review", "verify", "test", "audit", "quality"},
+        "execute_bash_command": {"run", "install", "setup", "start", "build", "serve", "deploy"},
+        "execute_python_code": {"run", "script", "automation", "python"},
+        "fetch_design_blueprint": {"design", "blueprint", "style", "aesthetic"},
+        "load_dev_workflow": {"workflow", "rules", "design", "standards"},
+        "generate_image": {"image", "asset", "logo", "icon"},
+        "save_to_memory": {"remember", "memory", "preference"},
+    }
+
+    def _plan_tokens(self, text: str) -> set:
+        raw = re.findall(r"[a-z0-9]+", (text or "").lower())
+        out = set()
+        for w in raw:
+            if len(w) < 3 or w in self._PLAN_STOP:
+                continue
+            out.add(self._PLAN_SYNONYMS.get(w, w))
+        return out
+
+    def _plan_key(self, title: str) -> str:
+        return " ".join(sorted(self._plan_tokens(title)))[:60]
+
+    def _sync_plan_progress(self, fn_n: str, args_d, res_str: str, is_err: bool) -> str:
+        """Keeps the visible checklist honest without waiting for the model to re-emit it.
+
+        After every successful tool call the action is matched against the checklist:
+        - work that clearly targets a LATER step ticks the current step off and promotes
+          the targeted step to in_progress (so the UI stops staring at step 1),
+        - if the checklist has been idle for a few calls, a short sync reminder is
+          appended to the tool result so the model brings the statuses up to date.
+        Never touches explicit failed / skipped steps.
+        """
+        plan = getattr(self, "current_plan", None)
+        if not plan or fn_n == "update_plan":
+            return ""
+        if not isinstance(getattr(self, "_plan_work", None), dict):
+            self._plan_work = {}
+        self._plan_idle_calls = int(getattr(self, "_plan_idle_calls", 0)) + 1
+
+        active = None
+        for i, s in enumerate(plan):
+            if s.get("status") == "in_progress":
+                active = i
+                break
+        if active is None:
+            for i, s in enumerate(plan):
+                if s.get("status") == "pending":
+                    active = i
+                    break
+        if active is None:
+            return ""
+
+        blob = (fn_n or "").replace("_", " ") + " "
+        if isinstance(args_d, dict):
+            for k in ("command", "goal", "path", "root_dir", "query_or_url", "target_text",
+                      "app_name", "title", "pattern", "design_spec", "project_name", "expected_text"):
+                v = args_d.get(k)
+                if v:
+                    blob += str(v)[:220] + " "
+        toks = self._plan_tokens(blob)
+        tool_words = self._PLAN_TOOL_WORDS.get(fn_n, set())
+
+        scores = []
+        for s in plan:
+            if s.get("status") in ("done", "failed", "skipped"):
+                scores.append(-1)
+                continue
+            stoks = self._plan_tokens(s.get("title", ""))
+            exact = stoks & toks
+            fuzzy = set()
+            for t in stoks - exact:
+                if len(t) < 4:
+                    continue
+                for o in toks:
+                    if len(o) >= 4 and (o.startswith(t[:4]) or t.startswith(o[:4])):
+                        fuzzy.add(t)
+                        break
+            sc = len(exact) * 2.5 + len(fuzzy) * 1.0
+            fam = stoks & tool_words
+            if fam:
+                sc += 3.0 + min(len(fam) - 1, 2) * 0.5
+            scores.append(sc)
+
+        best_i, best_sc = max(enumerate(scores), key=lambda x: x[1]) if scores else (None, -1)
+
+        active_sc = scores[active] if 0 <= active < len(scores) else -1.0
+        strong_move = best_sc >= 3.0 and best_sc >= active_sc + 1.5
+        weak_move = self._plan_work.get(active, 0) >= 1 and best_sc >= active_sc + 0.5
+
+        if not is_err:
+            if best_i is not None and best_sc > 0 and best_i > active and (strong_move or weak_move):
+                # The action clearly belongs to a later step: tick the current one and move up.
+                ticked = []
+                for j in range(active, best_i):
+                    if plan[j].get("status") not in ("failed", "skipped"):
+                        plan[j]["status"] = "done"
+                        ticked.append(plan[j]["title"])
+                plan[best_i]["status"] = "in_progress"
+                self._plan_work = {best_i: 1}
+                self._plan_idle_calls = 0
+                self.current_plan = plan
+                self.notify_plan_update()
+                return (
+                    f"[PLAN SYNC] Finished automatically: {'; '.join(ticked)}. "
+                    f"Now in_progress: {plan[best_i]['title']}. "
+                    "If that is wrong, correct it with update_plan. Otherwise continue and call "
+                    "update_plan when the next step finishes."
+                )
+            self._plan_work[active] = self._plan_work.get(active, 0) + 1
+
+        # Stale-checklist reminder (never for update_plan itself).
+        if self._plan_idle_calls >= 2:
+            self._plan_idle_calls = 0
+            remaining = [s["title"] for s in plan if s.get("status") not in ("done", "failed", "skipped")]
+            return (
+                f"[PLAN STALE] The visible checklist still shows '{plan[active]['title']}' as in_progress "
+                f"after several actions. Call update_plan right now with the true statuses "
+                f"(remaining: {'; '.join(remaining[:6])}). Keep exactly one step in_progress."
+            )
+        return ""
+
+    def _sub_event_push(self, text: str) -> None:
+        """Thread-safe: append one nested log line to the running subagent event card."""
+        import time
+        parent = (getattr(self, "_sub_event_ctx", None) or {}).get("parent")
+        if not isinstance(parent, dict):
+            return
+        try:
+            lock = getattr(self, "_event_lock", None)
+            if lock:
+                with lock:
+                    kids = parent.setdefault("children", [])
+                    if len(kids) >= 60:
+                        return
+                    kids.append({
+                        "id": f"{parent.get('id')}.{len(kids) + 1}",
+                        "content": sanitize_text(str(text or ""))[:160],
+                        "ts": round(time.time(), 2),
+                    })
+            else:
+                print("[Brain Sub-Event] event lock missing, skipped")
+                return
+            self.notify_event_update()
+        except Exception as e:
+            print(f"[Brain Sub-Event Error] {e}")
+
     def notify_event_update(self):
         if hasattr(self, 'on_event_update') and callable(self.on_event_update):
             try:
-                events = [dict(e) for e in list(self.current_events)]
+                lock = getattr(self, "_event_lock", None)
+                if lock:
+                    with lock:
+                        snapshot = [dict(e) for e in list(self.current_events)]
+                        for ev_copy in snapshot:
+                            kids = ev_copy.get("children")
+                            if isinstance(kids, list):
+                                ev_copy["children"] = [dict(k) for k in list(kids)]
+                else:
+                    snapshot = [dict(e) for e in list(self.current_events)]
+                events = snapshot
                 self.on_event_update(events, getattr(self, "current_status", ""), getattr(self, "current_session_id", None))
             except Exception as e:
                 print(f"[Brain Event Callback Error] {e}")
@@ -969,7 +1488,7 @@ class Brain:
             try:
                 self.on_token_stream(
                     sanitize_text(full_text or ""),
-                    (delta_text or "").replace("—", "-").replace("–", "-"),
+                    (delta_text or "").replace(chr(0x2014), "-").replace(chr(0x2013), "-"),
                     getattr(self, "current_session_id", None),
                 )
             except Exception as e:
@@ -1104,6 +1623,668 @@ class Brain:
             if last_role != "assistant":
                 repaired.append({"role": "assistant", "content": "Stopped by user."})
         self.history = repaired
+
+    def _compact_completed_turns(self, keep_recent_turns: int = 4):
+        """Collapses older completed turns into a concise ledger without slicing off multi-tool tasks."""
+        if len(self.history) <= 1:
+            return
+        sys_msg = self.history[0]
+        turns = []
+        cur = []
+        for msg in self.history[1:]:
+            role = msg.get("role") if isinstance(msg, dict) else getattr(msg, "role", None)
+            if role == "user":
+                if cur:
+                    turns.append(cur)
+                cur = [msg]
+            else:
+                cur.append(msg)
+        if cur:
+            turns.append(cur)
+
+        if len(turns) <= keep_recent_turns:
+            return
+
+        older_turns = turns[:-keep_recent_turns]
+        kept_turns = turns[-keep_recent_turns:]
+        ledger_lines = []
+        for t_msgs in older_turns:
+            u_txt = ""
+            a_txt = ""
+            tools_used = []
+            for m in t_msgs:
+                r = m.get("role") if isinstance(m, dict) else getattr(m, "role", None)
+                c = m.get("content", "") if isinstance(m, dict) else getattr(m, "content", "")
+                if isinstance(c, list):
+                    c = " ".join(p.get("text", "") for p in c if isinstance(p, dict) and p.get("type") == "text")
+                c = str(c or "").strip()
+                if r == "user" and not u_txt:
+                    if c.startswith("[SESSION LEDGER"):
+                        ledger_lines.append(c)
+                        u_txt = ""
+                        break
+                    u_txt = c[:120].replace("\n", " ")
+                elif r == "assistant":
+                    tcs = m.get("tool_calls") if isinstance(m, dict) else getattr(m, "tool_calls", None)
+                    if tcs:
+                        for tc in tcs:
+                            fn = tc.get("function", {}).get("name", "") if isinstance(tc, dict) else getattr(getattr(tc, "function", None), "name", "")
+                            if fn and fn not in tools_used:
+                                tools_used.append(fn)
+                    if c:
+                        a_txt = c[:120].replace("\n", " ")
+            if u_txt:
+                t_tag = f" [tools: {', '.join(tools_used[:4])}]" if tools_used else ""
+                ledger_lines.append(f"- User: {u_txt}{t_tag} -> Assistant: {a_txt or 'done'}")
+
+        ledger_text = "[SESSION LEDGER - Prior Turns Summary]\n" + "\n".join(ledger_lines[-8:])
+        rebuilt = [sys_msg, {"role": "user", "content": ledger_text}, {"role": "assistant", "content": "Understood, continuing with full prior context."}]
+        for t_msgs in kept_turns:
+            rebuilt.extend(t_msgs)
+        self.history = self._sanitize_messages_for_api(rebuilt)
+
+    def _select_tools_for_turn(self, text: str, is_voice: bool = False) -> list:
+        """Selects only relevant tool schemas per turn to slash prompt schema tokens cleanly.
+
+        The subagent tools (`delegate_codebase_scan`, `review_and_verify`) are NEVER
+        keyword-gated: they are injected into every single turn (chat and voice) so
+        any agent can always hand raw exploration / verification to a subagent.
+        """
+        q = (text or "").lower()
+        subagent_tools = {"delegate_codebase_scan", "review_and_verify"}
+        used_in_history = set()
+        for m in self.history[1:]:
+            tcs = m.get("tool_calls") if isinstance(m, dict) else getattr(m, "tool_calls", None)
+            if tcs:
+                for tc in tcs:
+                    fn = tc.get("function", {}).get("name", "") if isinstance(tc, dict) else getattr(getattr(tc, "function", None), "name", "")
+                    if fn:
+                        used_in_history.add(fn)
+
+        if is_voice:
+            allowed = {
+                "close_voice_assistant", "open_workspace_chatbox",
+                "execute_bash_command", "smart_action_router", "fast_browser_surf",
+                "save_to_memory", "remove_from_memory", "update_settings",
+                "click_screen_element", "get_session_history",
+            } | subagent_tools
+            return [t for t in TOOLS if t.get("function", {}).get("name") in allowed]
+
+        allowed = {
+            "execute_bash_command", "execute_python_code",
+            "repo_map", "search_code", "read_file_lines", "patch_file",
+            "rollback_file", "verify_project",
+            "smart_action_router", "fast_browser_surf", "update_plan",
+            "save_to_memory", "remove_from_memory", "log_failed_action",
+        } | subagent_tools
+        allowed.update(used_in_history & {
+            "load_dev_workflow", "fetch_design_blueprint", "generate_image",
+            "remove_image_background", "click_screen_element",
+            "execute_batched_perception_action", "get_session_history", "update_settings",
+        })
+
+        if any(k in q for k in ("build", "create", "website", "web app", "frontend", "landing", "ui", "dashboard", "design", "html", "css", "react", "app", "code", "project", "refactor", "debug", "bug", "fix", "audit", "test", "review")):
+            allowed.update({"load_dev_workflow", "fetch_design_blueprint"})
+        if any(k in q for k in ("image", "draw", "logo", "icon", "photo", "picture", "cutout", "background", "transparent", "mockup", "banner")):
+            allowed.update({"generate_image", "remove_image_background"})
+        if any(k in q for k in ("click", "button", "press", "tap", "screen", "window", "dialog", "ocr", "wait for", "ui ")):
+            allowed.update({"click_screen_element", "execute_batched_perception_action"})
+        if any(k in q for k in ("history", "earlier", "previous", "before", "last chat", "session", "remember", "did we talk", "did i say", "what did i ask", "look up", "recall", "search chat", "past conversation")):
+            allowed.add("get_session_history")
+        if any(k in q for k in ("tone", "voice", "tts", "speed", "password", "sudo", "setting")):
+            allowed.add("update_settings")
+
+        return [t for t in TOOLS if t.get("function", {}).get("name") in allowed]
+
+    def _build_cache_friendly_history(self, has_active_image: bool, is_voice: bool) -> list:
+        """
+        Prepares outgoing API history while keeping active-loop prefix byte-stable
+        for prompt caching, compacting ONLY completed prior turns or fixed blocks.
+        """
+        sanitized = []
+        for msg in self.history:
+            if isinstance(msg, dict) and isinstance(msg.get("content"), list) and not has_active_image:
+                text_only = "\n".join(
+                    p.get("text", "") for p in msg.get("content", [])
+                    if isinstance(p, dict) and p.get("type") == "text"
+                ).strip()
+                sanitized.append({"role": msg.get("role"), "content": text_only})
+            else:
+                sanitized.append(msg)
+
+        validated = []
+        for i, msg in enumerate(sanitized):
+            validated.append(msg)
+            tool_calls = getattr(msg, "tool_calls", None) if not isinstance(msg, dict) else msg.get("tool_calls")
+            if tool_calls:
+                tc_ids = {tc.id if not isinstance(tc, dict) else tc.get("id") for tc in tool_calls}
+                fulfilled = set()
+                for nxt in sanitized[i + 1:]:
+                    role = getattr(nxt, "role", None) if not isinstance(nxt, dict) else nxt.get("role")
+                    if role == "tool":
+                        tid = getattr(nxt, "tool_call_id", None) if not isinstance(nxt, dict) else nxt.get("tool_call_id")
+                        if tid in tc_ids:
+                            fulfilled.add(tid)
+                    else:
+                        break
+                for tc in tool_calls:
+                    tid = tc.id if not isinstance(tc, dict) else tc.get("id")
+                    tname = getattr(tc.function, "name", "tool") if not isinstance(tc, dict) else tc.get("function", {}).get("name", "tool")
+                    if tid not in fulfilled:
+                        validated.append({"role": "tool", "tool_call_id": tid, "name": tname, "content": "Action stopped by user request."})
+
+        if is_voice and len(validated) > 7:
+            validated = [validated[0]] + validated[-6:]
+
+        user_indices = [i for i, m in enumerate(validated) if (m.get("role") if isinstance(m, dict) else getattr(m, "role", None)) == "user"]
+        current_user_idx = user_indices[-1] if user_indices else 0
+
+        # Identify oversized active-loop tool messages ONLY in fixed blocks of 10 so prompt cache stays intact
+        active_tool_idxs = [
+            i for i, m in enumerate(validated)
+            if i > current_user_idx and (m.get("role") if isinstance(m, dict) else getattr(m, "role", None)) == "tool"
+        ]
+        frozen_block_limit = (len(active_tool_idxs) // 10) * 10 - 4
+        frozen_active_tool_idxs = set(active_tool_idxs[:max(0, frozen_block_limit)]) if frozen_block_limit > 0 else set()
+
+        pruned = []
+        for idx, m in enumerate(validated):
+            role = m.get("role") if isinstance(m, dict) else getattr(m, "role", None)
+            if 0 < idx < current_user_idx:
+                if role == "tool":
+                    c_str = m.get("content", "") if isinstance(m, dict) else getattr(m, "content", "")
+                    if isinstance(c_str, str) and len(c_str) > 160:
+                        cm = dict(m) if isinstance(m, dict) else {"role": "tool", "tool_call_id": getattr(m, "tool_call_id", ""), "name": getattr(m, "name", "tool")}
+                        cm["content"] = c_str[:140] + "... [prior turn output compacted]"
+                        pruned.append(cm)
+                        continue
+                elif role == "assistant":
+                    tcs = m.get("tool_calls") if isinstance(m, dict) else getattr(m, "tool_calls", None)
+                    c_str = m.get("content", "") if isinstance(m, dict) else getattr(m, "content", "")
+                    if tcs:
+                        compact_tcs = []
+                        for tc in tcs:
+                            tid = tc.id if not isinstance(tc, dict) else tc.get("id")
+                            fn = tc.function.name if not isinstance(tc, dict) else tc.get("function", {}).get("name", "")
+                            raw_a = tc.function.arguments if not isinstance(tc, dict) else tc.get("function", {}).get("arguments", "{}")
+                            if len(str(raw_a)) > 140:
+                                raw_a = json.dumps({"notice": "prior turn arguments compacted"})
+                            compact_tcs.append({"id": tid, "type": "function", "function": {"name": fn, "arguments": raw_a}})
+                        pruned.append({
+                            "role": "assistant",
+                            "content": (c_str[:160] + "... [compacted]") if isinstance(c_str, str) and len(c_str) > 180 else c_str,
+                            "tool_calls": compact_tcs
+                        })
+                        continue
+                    elif isinstance(c_str, str) and len(c_str) > 300:
+                        pruned.append({"role": role, "content": c_str[:220] + "... [compacted]"})
+                        continue
+
+            if idx in frozen_active_tool_idxs:
+                c_str = m.get("content", "") if isinstance(m, dict) else getattr(m, "content", "")
+                if isinstance(c_str, str) and len(c_str) > 320:
+                    cm = dict(m) if isinstance(m, dict) else {"role": "tool", "tool_call_id": getattr(m, "tool_call_id", ""), "name": getattr(m, "name", "tool")}
+                    cm["content"] = c_str[:280] + "... [older step compacted in batch]"
+                    pruned.append(cm)
+                    continue
+
+            pruned.append(m)
+        return pruned
+
+    def _dispatch_tool(self, function_name: str, args: dict, is_voice: bool = False) -> tuple:
+        """Executes a single tool call cleanly and returns (result_str, step_label_or_none, status_msg)."""
+        import time
+        step_label = None
+        status_done = None
+        if function_name == "close_voice_assistant":
+            self.should_close_voice = True
+            return "Voice assistant will close.", "Closed voice assistant", "Closing Voice Assistant..."
+        elif function_name == "open_workspace_chatbox":
+            p = args.get("prompt", "")
+            try:
+                import server
+                server.trigger_open_chat(p)
+                return "Workspace chatbox opened and prompt submitted successfully.", "Opened workspace chatbox", "Workspace chatbox opened"
+            except Exception as e:
+                return f"Error opening chatbox: {e}", "Opened workspace chatbox", "Workspace chatbox error"
+        elif function_name == "execute_bash_command":
+            cmd = args.get("command", "")
+            t0 = time.time()
+            res = execute_bash_command(cmd)
+            dur = round(time.time() - t0, 2)
+            status_done = "Action completed" if is_voice else f"Ran: {cmd[:45]} ({dur}s)"
+            return res, f"Executed command: {cmd}", status_done
+        elif function_name == "execute_python_code":
+            t0 = time.time()
+            res = execute_python_code(args.get("code", ""))
+            dur = round(time.time() - t0, 2)
+            status_done = "Calculation completed" if is_voice else f"Ran Python ({dur}s)"
+            return res, "Executed Python code", status_done
+        elif function_name == "repo_map":
+            res = repo_map(args.get("root_dir", "."), int(args.get("max_entries", 120) or 120))
+            return res, f"Mapped repository: {args.get('root_dir', '.')}", "Mapped repository"
+        elif function_name == "search_code":
+            res = search_code(
+                args.get("pattern", ""),
+                path=args.get("path", "."),
+                file_glob=args.get("file_glob", ""),
+                max_results=int(args.get("max_results", 40) or 40)
+            )
+            return res, f"Searched code for '{args.get('pattern', '')}'", "Searched workspace"
+        elif function_name == "read_file_lines":
+            res = read_file_lines(
+                args.get("path", ""),
+                start_line=int(args.get("start_line", 1) or 1),
+                end_line=int(args.get("end_line", 160) or 160)
+            )
+            return res, f"Read lines in {args.get('path', '')}", "Read file lines"
+        elif function_name == "patch_file":
+            res = patch_file(
+                args.get("path", ""),
+                target_text=args.get("target_text", ""),
+                replacement_text=args.get("replacement_text", ""),
+                edits=args.get("edits"),
+                create_if_missing=bool(args.get("create_if_missing", False))
+            )
+            return res, f"Patched {args.get('path', '')}", f"Patched {os.path.basename(args.get('path', 'file'))}"
+        elif function_name == "save_to_memory":
+            res = save_to_memory(args.get("fact_or_rule", ""))
+            return res, f"Saved to memory: {args.get('fact_or_rule', '')}", None
+        elif function_name == "remove_from_memory":
+            res = remove_from_memory(args.get("fact_or_rule", ""))
+            return res, f"Removed from memory: {args.get('fact_or_rule', '')}", None
+        elif function_name == "update_settings":
+            res = update_settings(
+                ai_tone=args.get("ai_tone"),
+                tts_enabled=args.get("tts_enabled"),
+                tts_voice=args.get("tts_voice"),
+                tts_speed=args.get("tts_speed"),
+                sudo_password=args.get("sudo_password")
+            )
+            return res, f"Updated settings: {res}", None
+        elif function_name == "generate_image":
+            res = generate_image(args.get("prompt", ""))
+            return res, "Generated image.", None
+        elif function_name == "remove_image_background":
+            res = remove_image_background(args.get("image_path_or_url", ""), args.get("output_path"))
+            return res, "Processed image background cutout.", None
+        elif function_name == "smart_action_router":
+            app_n = args.get("app_name", "")
+            act = args.get("action", "")
+            payl = args.get("payload", "")
+            t0 = time.time()
+            res = smart_action_router(app_n, act, payl)
+            dur = round(time.time() - t0, 2)
+            status_done = f"Automating {app_n} completed" if is_voice else f"Done: {app_n} {act} ({dur}s)"
+            return res, f"Smart Routed action for {app_n}: {act}", status_done
+        elif function_name == "log_failed_action":
+            desc = args.get("action_description", "")
+            res = log_failed_action(desc, args.get("reason", ""))
+            return res, f"Logged failed action pattern: {desc}", None
+        elif function_name == "execute_batched_perception_action":
+            app_n = args.get("app_name", "")
+            res = execute_batched_perception_action(app_n, args.get("expected_text", ""), args.get("action_keys", "enter"))
+            return res, f"Executed batched perception for {app_n}", None
+        elif function_name == "click_screen_element":
+            t_text = args.get("target_text", "")
+            res = click_screen_element(
+                t_text,
+                button=args.get("button", "left"),
+                clicks=args.get("clicks", 1),
+                app_name=args.get("app_name", "")
+            )
+            return res, f"Clicked screen element '{t_text}'", None
+        elif function_name == "execute_category_task":
+            cat = args.get("category", "")
+            res = execute_category_task(cat, args.get("payload_json", "{}"))
+            return res, f"Executed category executor for {cat}", None
+        elif function_name == "fast_browser_surf":
+            act = args.get("action", "search")
+            q_or_u = args.get("query_or_url", "")
+            steps = args.get("interaction_steps", [])
+            prof = args.get("profile_name", "default")
+            ch = args.get("channel")
+            cdp = args.get("cdp_url")
+            t0 = time.time()
+            try:
+                from executors.browser_executor import run_browser_task
+                res_obj = run_browser_task({
+                    "action": act,
+                    "query_or_url": q_or_u,
+                    "steps": steps or [],
+                    "profile_name": prof,
+                    "channel": ch,
+                    "cdp_url": cdp,
+                })
+                res = json.dumps(res_obj, indent=2) if isinstance(res_obj, dict) else str(res_obj)
+            except Exception:
+                res = fast_browser_surf(act, q_or_u, steps, profile_name=prof, channel=ch)
+            dur = round(time.time() - t0, 2)
+            status_done = "Web task completed" if is_voice else f"Web {act} completed ({dur}s)"
+            return compact_output(res, max_chars=5500, label="browser"), f"Fast browser surf ({act}): {q_or_u}", status_done
+        elif function_name == "get_session_history":
+            import re as _re
+
+            def _strip_ctx(_t):
+                return _re.sub(r'\n*<system_context>.*?</system_context>', '', _t or '', flags=_re.DOTALL).strip()
+
+            target_sid = args.get("session_id") or getattr(self, "current_session_id", None)
+            list_all = args.get("list_all_sessions", False)
+            msg_limit = args.get("limit")
+            query = (args.get("query") or "").strip()
+            recent_n = args.get("recent")
+            try:
+                ctx_n = max(0, min(int(args.get("context")), 2)) if args.get("context") is not None else 0
+            except Exception:
+                ctx_n = 0
+            _hist_base = os.path.dirname(os.path.abspath(__file__))
+            _hist_data = os.environ.get("TILUX_USER_DATA_DIR") or _hist_base
+            chat_file = os.path.join(_hist_data, "chat_sessions.json")
+            if not os.path.exists(chat_file):
+                chat_file = os.path.join(_hist_base, "chat_sessions.json")
+            sessions_data = []
+            if os.path.exists(chat_file):
+                try:
+                    with open(chat_file, "r", encoding="utf-8") as f:
+                        sessions_data = json.load(f)
+                except Exception:
+                    sessions_data = []
+            if list_all:
+                if not sessions_data:
+                    return "No saved chat sessions found.", "Listed all chat sessions from disk", None
+                lines = ["All Saved Chat Sessions:"]
+                for idx, s in enumerate(sessions_data, 1):
+                    sid = s.get("id", "unknown")
+                    marker = " (ACTIVE)" if sid == target_sid else ""
+                    lines.append(f"{idx}. ID: {sid} | Title: \"{s.get('title', 'Untitled')}\" | {len(s.get('messages', []))} msgs | Time: {s.get('timestamp', '')}{marker}")
+                return "\n".join(lines), "Listed all chat sessions from disk", None
+            # ---- targeted keyword lookup (no full dump) ----
+            _terms = [t for t in _re.split(r'[^a-z0-9_.\-]+', query.lower()) if t] if query else []
+            if _terms:
+                explicit_sid = args.get("session_id")
+                scope = [s for s in sessions_data if s.get("id") == explicit_sid] if explicit_sid else sessions_data
+                if not scope:
+                    scope = sessions_data
+                hits = []
+                for strict in (True, False):
+                    if hits:
+                        break
+                    for s in scope:
+                        for i, m in enumerate(s.get("messages", [])):
+                            txt = _strip_ctx((m.get("text") or "").strip())
+                            if not txt:
+                                continue
+                            low = txt.lower()
+                            if strict and not all(t in low for t in _terms):
+                                continue
+                            if not strict and not any(t in low for t in _terms):
+                                continue
+                            hits.append((s.get("updated_at_ts", 0) or 0, i, s, m, txt))
+                if not hits:
+                    return (f"No saved message matched '{query}'. Try a single short keyword, or call list_all_sessions=true to see what is stored."), f"History search '{query}': no matches", None
+                hits.sort(key=lambda h: (h[0], h[1]), reverse=True)
+                out = []
+                seen = set()
+                total_chars = 0
+                for _ts, i, s, m, txt in hits:
+                    if total_chars > 6500:
+                        break
+                    sid_short = s.get("id") or "?"
+                    s_msgs = s.get("messages", [])
+                    lo = max(0, i - ctx_n)
+                    hi = min(len(s_msgs), i + ctx_n + 1)
+                    for j in range(lo, hi):
+                        key = (sid_short, j)
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                        raw_j = _strip_ctx(((s_msgs[j].get("text") or "").strip()))
+                        sender_j = (s_msgs[j].get("sender") or "unknown").upper()
+                        if j == i:
+                            lowj = raw_j.lower()
+                            pos = min([lowj.find(t) for t in _terms if lowj.find(t) >= 0] or [0])
+                            st = max(0, pos - 150)
+                            en = min(len(raw_j), pos + 420)
+                            snip = ("..." if st > 0 else "") + raw_j[st:en].replace("\n", " ") + ("..." if en < len(raw_j) else "")
+                            tag = "*"
+                        else:
+                            snip = raw_j[:180].replace("\n", " ") + ("..." if len(raw_j) > 180 else "")
+                            tag = "-"
+                        line = f"  {tag}[{j + 1}] {sender_j}: {snip}"
+                        total_chars += len(line)
+                        out.append(line)
+                header = (f"History keyword search: '{query}' - {len(hits)} matching message(s) across {len({(h[2].get('id') or '') for h in hits})} session(s), newest first "
+                          f"(showing {len(seen)} message line(s); * = matched hit, - = surrounding context).\n"
+                          f"Session ids: " + ", ".join(sorted({(h[2].get('id') or '?') for h in hits})[:6]) + "\n")
+                tail = "\n(output trimmed - narrow the query for more)" if total_chars > 6500 else ""
+                return header + "\n".join(out) + tail, f"History keyword search '{query}': {len(hits)} hits", None
+            target_session = next((s for s in sessions_data if target_sid and s.get("id") == target_sid), None)
+            if not target_session and sessions_data:
+                target_session = max(sessions_data, key=lambda x: x.get("updated_at_ts", 0))
+            if target_session:
+                all_msgs = target_session.get("messages", [])
+                msgs = all_msgs
+                start_idx = 1
+                if recent_n and isinstance(recent_n, int) and recent_n > 0:
+                    msgs = all_msgs[-recent_n:]
+                    start_idx = max(1, len(all_msgs) - len(msgs) + 1)
+                if msg_limit and isinstance(msg_limit, int) and msg_limit > 0:
+                    msgs = msgs[:msg_limit]
+                log_lines = []
+                for idx, m in enumerate(msgs, start_idx):
+                    clean_text = _strip_ctx((m.get("text") or "").strip())
+                    snippet = clean_text[:350] + ("..." if len(clean_text) > 350 else "")
+                    log_lines.append(f"[{idx}] {m.get('sender', 'Unknown').upper()}: {snippet}")
+                sid_str = target_session.get("id", "current")
+                body = "\n".join(log_lines) if log_lines else "Session has no messages."
+                _budget = 14000
+                if len(body) > _budget:
+                    kept = []
+                    _tot = 0
+                    for _ln in reversed(log_lines):
+                        if _tot + len(_ln) > _budget:
+                            break
+                        kept.append(_ln)
+                        _tot += len(_ln) + 1
+                    _dropped = len(log_lines) - len(kept)
+                    body = f"(oldest {_dropped} messages omitted to save context - use query= or recent= to target them)\n" + "\n".join(reversed(kept))
+                return (f"Ground Truth Session History for '{sid_str}' ({len(msgs)} of {len(all_msgs)} messages, oldest first):\n\n" + body), f"Loaded ground-truth history from disk for {sid_str} ({len(msgs)} msgs)", None
+            log_lines = []
+            turn = 0
+            for h_msg in self.history:
+                role = h_msg.get("role", "") if isinstance(h_msg, dict) else getattr(h_msg, "role", "")
+                if role == "system":
+                    continue
+                content = h_msg.get("content", "") if isinstance(h_msg, dict) else getattr(h_msg, "content", "")
+                if isinstance(content, list):
+                    content = " ".join(p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text")
+                content = _re.sub(r'\n*<system_context>.*?</system_context>', '', str(content or ""), flags=_re.DOTALL).strip()
+                turn += 1
+                label = "USER" if role == "user" else "TILUX"
+                log_lines.append(f"[{turn}] {label}: {content[:300] + ('...' if len(content) > 300 else '')}")
+            return ("In-memory session buffer:\n\n" + ("\n".join(log_lines) if log_lines else "No messages yet.")), "Read in-memory session buffer", None
+        elif function_name == "load_dev_workflow":
+            return load_dev_workflow(), "Loaded software development workflow", "Loaded development workflow"
+        elif function_name == "fetch_design_blueprint":
+            p_name = args.get("project_name", "tilux_project")
+            return fetch_design_blueprint(p_name, args.get("design_spec", "")), f"Fetched design blueprint for {p_name}", f"Fetched design blueprint for {p_name}"
+        elif function_name == "rollback_file":
+            res = rollback_file(args.get("path", ""))
+            return res, f"Rolled back {args.get('path', '')}", f"Reverted {os.path.basename(args.get('path', 'file'))}"
+        elif function_name == "verify_project":
+            res = verify_project(args.get("root_dir", "."))
+            return res, f"Verified project in {args.get('root_dir', '.')}", "Verified project"
+        elif function_name == "delegate_codebase_scan":
+            res = self._run_codebase_scan_subagent(args.get("goal", ""), args.get("root_dir", "."))
+            return res, f"Scanned codebase for: {args.get('goal', '')[:120]}", "Subagent codebase scan finished"
+        elif function_name == "review_and_verify":
+            res = self._run_code_reviewer_subagent(args.get("root_dir", "."), args.get("goal", ""))
+            return res, f"Reviewed & verified changes in {args.get('root_dir', '.')}", "Code review & verification complete"
+        elif function_name == "update_plan":
+            self.set_plan(args.get("steps") or [])
+            return "Plan checklist updated cleanly.", None, "Updated execution plan"
+        return "Error: Unknown tool.", f"Attempted unknown tool: {function_name}", None
+
+    def _run_codebase_scan_subagent(self, goal: str, root_dir: str = ".") -> str:
+        """
+        Isolated read-only explorer subagent (keeps raw file search output out of main context).
+        Runs up to 8 fast turns using repo_map, search_code, and read_file_lines.
+        """
+        if not self.client:
+            return "Error: Brain client unavailable for subagent scan."
+        target_dir = os.path.abspath(os.path.expanduser(root_dir or "."))
+        scan_tools = [t for t in TOOLS if t.get("function", {}).get("name") in ("repo_map", "search_code", "read_file_lines")]
+        sub_msgs = [
+            {
+                "role": "system",
+                "content": (
+                    "You are Tilux Subagent Scanner (read-only codebase explorer). "
+                    f"Explore {target_dir} to answer the goal using minimal targeted tool calls. "
+                    "Prefer repo_map -> search_code -> read_file_lines in parallel batches. "
+                    "Never read or disclose secrets, API keys, tokens, credentials, .env files, or internal provider names. "
+                    "When ready, return ONLY a crisp engineering brief under 350 words: "
+                    "1) Exact file paths & line ranges, 2) Key symbols & callers, 3) Exact minimal edit plan."
+                )
+            },
+            {"role": "user", "content": f"Project root: {target_dir}\nInvestigation goal: {goal}"}
+        ]
+        from concurrent.futures import ThreadPoolExecutor
+        self._sub_event_push(f"goal: {str(goal)[:150]}")
+        for _round in range(8):
+            if self.abort_flag:
+                return "Subagent scan aborted."
+            self._sub_event_push(f"turn {_round + 1}: planning next reads")
+            try:
+                resp = self.client.chat.completions.create(
+                    model="deepseek-flash",
+                    messages=sub_msgs,
+                    tools=scan_tools,
+                    max_tokens=1100,
+                )
+                if hasattr(resp, "usage") and resp.usage:
+                    from usage_tracker import usage_tracker
+                    pt_d = getattr(resp.usage, "prompt_tokens_details", None)
+                    c_hit = (pt_d.get("cached_tokens", 0) if isinstance(pt_d, dict) else getattr(pt_d, "cached_tokens", 0)) or getattr(resp.usage, "prompt_cache_hit_tokens", 0) or 0
+                    usage_tracker.record_usage(
+                        getattr(resp.usage, "prompt_tokens", 0) or 0,
+                        getattr(resp.usage, "completion_tokens", 0) or 0,
+                        model="deepseek-flash",
+                        raw_cost=getattr(resp.usage, "cost", None),
+                        cache_hit_tokens=c_hit,
+                        cache_miss_tokens=getattr(resp.usage, "prompt_cache_miss_tokens", 0) or 0,
+                    )
+                msg = resp.choices[0].message
+                tcs = getattr(msg, "tool_calls", None)
+                if not tcs:
+                    self._sub_event_push("brief ready")
+                    return compact_output(sanitize_text(msg.content or "Scan completed."), max_chars=6000, label="scan_brief")
+
+                sub_msgs.append({"role": "assistant", "content": msg.content or "", "tool_calls": [
+                    {"id": tc.id or f"sc_{i}", "type": "function", "function": {"name": tc.function.name, "arguments": tc.function.arguments or "{}"}}
+                    for i, tc in enumerate(tcs)
+                ]})
+
+                def _exec_scan_tc(tc):
+                    try:
+                        a = json.loads(tc.function.arguments or "{}")
+                    except Exception:
+                        a = {}
+                    fn = tc.function.name
+                    if fn == "repo_map":
+                        _lbl = f"repo_map {os.path.basename(str(a.get('root_dir', target_dir)).rstrip('/'))} · {a.get('max_entries', 120)} entries"
+                        self._sub_event_push(_lbl)
+                        return repo_map(a.get("root_dir", target_dir), int(a.get("max_entries", 120) or 120))
+                    elif fn == "search_code":
+                        _lbl = f"search_code \"{str(a.get('pattern', ''))[:70]}\""
+                        self._sub_event_push(_lbl)
+                        return search_code(a.get("pattern", ""), path=a.get("path", target_dir), file_glob=a.get("file_glob", ""), max_results=int(a.get("max_results", 30) or 30))
+                    elif fn == "read_file_lines":
+                        _lbl = f"read_file_lines {os.path.basename(str(a.get('path', '')))} {a.get('start_line', 1)}-{a.get('end_line', 140)}"
+                        self._sub_event_push(_lbl)
+                        return read_file_lines(a.get("path", ""), start_line=int(a.get("start_line", 1) or 1), end_line=int(a.get("end_line", 140) or 140))
+                    return "Unsupported tool in read-only scanner."
+
+                with ThreadPoolExecutor(max_workers=min(4, len(tcs))) as pool:
+                    outs = list(pool.map(_exec_scan_tc, tcs))
+                for i, tc in enumerate(tcs):
+                    sub_msgs.append({"role": "tool", "tool_call_id": tc.id or f"sc_{i}", "name": tc.function.name, "content": compact_output(outs[i], 8000, "scan")})
+            except Exception as ex:
+                return f"Subagent scan error: {ex}"
+        self._sub_event_push("step limit reached - using last read as brief")
+        return compact_output(str(sub_msgs[-1].get("content", "Scan step limit reached.")), 6000, "scan_brief")
+
+    def _run_code_reviewer_subagent(self, root_dir: str = ".", goal: str = "") -> str:
+        """
+        Isolated verification & DeepSeek code review pass:
+        1) Runs zero-token AST/JS/JSON/TS verification + redacted git diff
+        2) Audits diff strictly with DeepSeek (deepseek-reasoner -> deepseek-flash) for bugs/regressions
+        """
+        target_dir = os.path.abspath(os.path.expanduser(root_dir or "."))
+        self._sub_event_push(f"verify_project {os.path.basename(target_dir.rstrip('/'))}")
+        verify_rep = verify_project(target_dir)
+        self._sub_event_push("git diff summary (secrets redacted)")
+        diff_rep = git_diff_summary(target_dir, max_chars=5500)
+        self._sub_event_push("reasoner audit of the diff")
+        if not self.client:
+            return f"{verify_rep}\n\n{diff_rep}"
+
+        review_msgs = [
+            {
+                "role": "system",
+                "content": (
+                    "You are Tilux Senior Code Reviewer. Inspect the project verification report and diff concisely. "
+                    "Check strictly for: syntax errors, broken callers/imports, logic/concurrency/edge-case bugs, secret/security leaks, or unverified requirements. "
+                    "Never disclose secrets, tokens, keys, credentials, or internal provider names. "
+                    "Output format:\nVERDICT: PASS | ISSUES_FOUND\n- Crisp bullet list of concrete file:line bugs (or 'None found')."
+                )
+            },
+            {
+                "role": "user",
+                "content": f"Goal: {goal or 'Verify workspace correctness'}\n\n{verify_rep}\n\n{diff_rep}"
+            }
+        ]
+        review_text = ""
+        for cand_model in ("deepseek-reasoner", "deepseek-flash"):
+            try:
+                resp = self.client.chat.completions.create(
+                    model=cand_model,
+                    messages=review_msgs,
+                    tools=None,
+                    max_tokens=900,
+                )
+                if hasattr(resp, "usage") and resp.usage:
+                    from usage_tracker import usage_tracker
+                    pt_d = getattr(resp.usage, "prompt_tokens_details", None)
+                    c_hit = (pt_d.get("cached_tokens", 0) if isinstance(pt_d, dict) else getattr(pt_d, "cached_tokens", 0)) or getattr(resp.usage, "prompt_cache_hit_tokens", 0) or 0
+                    usage_tracker.record_usage(
+                        getattr(resp.usage, "prompt_tokens", 0) or 0,
+                        getattr(resp.usage, "completion_tokens", 0) or 0,
+                        model=cand_model,
+                        raw_cost=getattr(resp.usage, "cost", None),
+                        cache_hit_tokens=c_hit,
+                        cache_miss_tokens=getattr(resp.usage, "prompt_cache_miss_tokens", 0) or 0,
+                    )
+                review_text = compact_output(sanitize_text(resp.choices[0].message.content or ""), 6000, "review")
+                break
+            except Exception:
+                continue
+        return f"{verify_rep}\n\nCode Review:\n{review_text or '(review skipped)'}"
+
+    def _pick_turn_model(self, has_active_image: bool, prompt_text: str = "", loop_count: int = 1, consecutive_error_turns: int = 0, pro_turns_used: int = 0) -> tuple:
+        """
+        Keeps all coding and task execution strictly on DeepSeek, reserving vision model strictly for active images.
+        Returns (model_name, used_pro_escalation).
+        """
+        if has_active_image:
+            return "google/gemini-3.1-pro-preview-high", False
+        return "deepseek-flash", False
+
+    def _is_parallel_safe_tool(self, fn_name: str, args: dict) -> bool:
+        if fn_name in ("repo_map", "search_code", "read_file_lines", "get_session_history", "load_dev_workflow"):
+            return True
+        if fn_name == "fast_browser_surf" and (args.get("action") in ("search", "read")):
+            return True
+        return False
 
     def clear_history(self):
         """Resets current memory history back to system persona."""
@@ -1329,29 +2510,13 @@ class Brain:
             else:
                 self.history.append({"role": "user", "content": user_content[0]["text"]})
 
-            # --- SLIDING WINDOW CONTEXT MANAGEMENT ---
-            # Keep 10 conversational turns in active context to keep requests lightweight
-            # and low-cost. If the user or model needs earlier history, get_session_history
-            # reads the full transcript directly from chat_sessions.json.
-            MAX_MEMORY_MESSAGES = 10
-
-            if len(self.history) > MAX_MEMORY_MESSAGES + 1:
-                sys_prompt = self.history[0]
-                recent = self.history[-MAX_MEMORY_MESSAGES:]
-
-                # Safely truncate: Never start the sliding window in the middle of a tool execution loop.
-                # Find the first clean 'user' message to start the new truncated context.
-                while len(recent) > 0:
-                    r = getattr(recent[0], "role", None) if not isinstance(recent[0], dict) else recent[0].get("role")
-                    if r == "user":
-                        break
-                    recent.pop(0)
-
-                self.history = [sys_prompt] + recent
-            # -----------------------------------------
+            # --- COMPACT TURN-BASED CONTEXT MANAGEMENT (Preserves Multi-Tool Tasks) ---
+            self._compact_completed_turns(keep_recent_turns=2 if is_voice else 4)
+            # ------------------------------------------------------------------------
 
             loop_count = 0
             import json, os
+            from concurrent.futures import ThreadPoolExecutor
             god_mode = True
             _base_dir = os.path.dirname(os.path.abspath(__file__))
             _data_dir = os.environ.get("TILUX_USER_DATA_DIR") or _base_dir
@@ -1363,7 +2528,28 @@ class Brain:
                         break
                     except Exception:
                         pass
-            max_loops = 9999 if god_mode else 15
+
+            # Replace fixed 15/9999 loop cliffs with adaptive watchdog + safety cap
+            max_safety_turns = 250
+            try:
+                default_spend_cap = 0.50 if god_mode else 0.25
+                cost_checkpoint_usd = float(os.environ.get("TILUX_TASK_COST_CHECKPOINT", default_spend_cap))
+            except Exception:
+                cost_checkpoint_usd = 0.50 if god_mode else 0.25
+
+            try:
+                from usage_tracker import usage_tracker as _start_ut
+                task_start_spent_usd = float(_start_ut.get_summary().get("total_spent_usd", 0.0) or 0.0)
+            except Exception:
+                task_start_spent_usd = 0.0
+
+            signature_counts = {}
+            recent_signatures = []
+            consecutive_error_turns = 0
+            no_progress_turns = 0
+            pro_turns_used = 0
+            watchdog_reason = ""
+            active_tools = self._select_tools_for_turn(text, is_voice=is_voice)
 
             def _build_live_billing_tag():
                 try:
@@ -1404,13 +2590,38 @@ class Brain:
                     tcs = msg.get("tool_calls") or []
                     if tcs:
                         p_chars += len(json.dumps(tcs, default=str))
-                tool_schema_overhead = 2000 if has_tools else 0
+                tool_schema_overhead = (len(active_tools) * 120) if has_tools else 0
                 est_p = max(15, (p_chars // 4) + image_tokens + tool_schema_overhead)
                 c_chars = len(content_txt or "") + len(reasoning_txt or "") + sum(len(str(tc.get("arguments", ""))) + len(str(tc.get("name", ""))) for tc in (tc_list or []))
                 est_c = max(1, (c_chars // 4) + 10)
                 return _SerializableUsage(prompt_tokens=est_p, completion_tokens=est_c)
 
-            while loop_count < max_loops:
+            def _append_to_last_user(api_msgs, suffix):
+                """Appends a hidden suffix to the last user message in the outgoing API payload."""
+                if not suffix:
+                    return
+                for rev_i in range(len(api_msgs) - 1, -1, -1):
+                    if isinstance(api_msgs[rev_i], dict) and api_msgs[rev_i].get("role") == "user":
+                        msg_copy = dict(api_msgs[rev_i])
+                        mc = msg_copy.get("content")
+                        if isinstance(mc, str):
+                            msg_copy["content"] = mc + suffix
+                        elif isinstance(mc, list) and mc and isinstance(mc[0], dict) and mc[0].get("type") == "text":
+                            new_list = [dict(part) if isinstance(part, dict) else part for part in mc]
+                            new_list[0]["text"] = str(new_list[0].get("text", "")) + suffix
+                            msg_copy["content"] = new_list
+                        api_msgs[rev_i] = msg_copy
+                        break
+
+            _PLAN_NUDGE = (
+                "\n\n<plan_check>You are mid-execution on a multi-step task but no plan checklist exists yet. "
+                "Call `update_plan` NOW with the ordered steps for the remaining work before your next tool call, "
+                "then keep it updated (in_progress -> done) as you complete each step.</plan_check>"
+            )
+            plan_nudge_count = 0
+
+            pruned_history = []
+            while loop_count < max_safety_turns:
                 if self.abort_flag:
                     self.abort_flag = False
                     self._clean_aborted_history()
@@ -1431,177 +2642,43 @@ class Brain:
                             "events": list(self.current_events),
                             "quota_exhausted": True
                         }
+                    if cost_checkpoint_usd > 0 and loop_count > 0:
+                        _cur_spent = float(_quota_ut.get_summary().get("total_spent_usd", 0.0) or 0.0)
+                        if (_cur_spent - task_start_spent_usd) >= cost_checkpoint_usd:
+                            watchdog_reason = (
+                                f"Reached single-task safety spend checkpoint (${_cur_spent - task_start_spent_usd:.3f} spent in this run). "
+                                "Pause and summarize progress so the user can decide whether to continue."
+                            )
+                            break
                 except Exception:
                     pass
 
-                    
                 loop_count += 1
-                
-                # Dynamic Vision Routing & History Structure Sanitization
-                sanitized_history = []
-                for msg in self.history:
-                    if isinstance(msg, dict):
-                        content = msg.get("content")
-                        if isinstance(content, list):
-                            if has_active_image:
-                                sanitized_history.append(msg)
-                            else:
-                                text_only = ""
-                                for part in content:
-                                    if part.get("type") == "text":
-                                        text_only += part["text"] + "\n"
-                                sanitized_history.append({"role": msg.get("role"), "content": text_only.strip()})
-                        else:
-                            sanitized_history.append(msg)
-                    else:
-                        sanitized_history.append(msg)
-
-                # Ensure all tool_calls in history have corresponding tool responses (fixes 400 error after Stop)
-                validated_history = []
-                for i, msg in enumerate(sanitized_history):
-                    validated_history.append(msg)
-                    tool_calls = getattr(msg, "tool_calls", None) if not isinstance(msg, dict) else msg.get("tool_calls")
-                    if tool_calls:
-                        tc_ids = {tc.id if not isinstance(tc, dict) else tc.get("id") for tc in tool_calls}
-                        fulfilled_ids = set()
-                        for next_msg in sanitized_history[i+1:]:
-                            role = getattr(next_msg, "role", None) if not isinstance(next_msg, dict) else next_msg.get("role")
-                            if role == "tool":
-                                t_id = getattr(next_msg, "tool_call_id", None) if not isinstance(next_msg, dict) else next_msg.get("tool_call_id")
-                                if t_id in tc_ids:
-                                    fulfilled_ids.add(t_id)
-                            else:
-                                break
-                        for tc in tool_calls:
-                            t_id = tc.id if not isinstance(tc, dict) else tc.get("id")
-                            t_name = getattr(tc.function, "name", "tool") if not isinstance(tc, dict) else tc.get("function", {}).get("name", "tool")
-                            if t_id not in fulfilled_ids:
-                                validated_history.append({
-                                    "role": "tool",
-                                    "tool_call_id": t_id,
-                                    "name": t_name,
-                                    "content": "Action stopped by user request."
-                                })
-
-                # --- MULTI-LEVEL TOKEN EFFICIENCY PRUNING ---
-                # 1. Identify older tool outputs (keep only the last 4 in full, truncate previous outputs)
-                tool_msg_indices = [idx for idx, m in enumerate(validated_history) if (m.get("role") if isinstance(m, dict) else getattr(m, "role", None)) == "tool"]
-                recent_tool_cutoff = set(tool_msg_indices[-4:]) if len(tool_msg_indices) > 4 else set(tool_msg_indices)
-
-                older_tool_ids = set()
-                for idx in tool_msg_indices:
-                    if idx not in recent_tool_cutoff:
-                        m = validated_history[idx]
-                        t_id = m.get("tool_call_id") if isinstance(m, dict) else getattr(m, "tool_call_id", None)
-                        if t_id:
-                            older_tool_ids.add(t_id)
-
-                # For voice mode: keep prompt lean and compact (system prompt + last 4 turns) to slash network TTFT
-                if is_voice and len(validated_history) > 5:
-                    validated_history = [validated_history[0]] + validated_history[-4:]
-
-                # 2. Identify conversational boundary: index of current user request
-                user_indices = [i for i, m in enumerate(validated_history) if (m.get("role") if isinstance(m, dict) else getattr(m, "role", None)) == "user"]
-                current_user_idx = user_indices[-1] if user_indices else 0
-
-                pruned_history = []
-                for idx, m in enumerate(validated_history):
-                    role = m.get("role") if isinstance(m, dict) else getattr(m, "role", None)
-
-                    # A. Compact older conversation turns prior to current user request
-                    if idx > 0 and idx < current_user_idx:
-                        c_str = m.get("content", "") if isinstance(m, dict) else getattr(m, "content", "")
-                        has_tc = bool(m.get("tool_calls") if isinstance(m, dict) else getattr(m, "tool_calls", None))
-                        if not has_tc and isinstance(c_str, str) and len(c_str) > 250:
-                            compact_m = dict(m) if isinstance(m, dict) else {"role": role}
-                            compact_m["content"] = c_str[:180] + "... [prior chat history truncated for token efficiency]"
-                            pruned_history.append(compact_m)
-                            continue
-
-                    # B. Compact older tool execution outputs
-                    if idx in tool_msg_indices and idx not in recent_tool_cutoff:
-                        c_str = m.get("content", "") if isinstance(m, dict) else getattr(m, "content", "")
-                        if isinstance(c_str, str) and len(c_str) > 150:
-                            compact_msg = dict(m) if isinstance(m, dict) else {"role": "tool", "tool_call_id": getattr(m, "tool_call_id", ""), "name": getattr(m, "name", "tool")}
-                            compact_msg["content"] = c_str[:120] + "... [prior output truncated for token efficiency]"
-                            pruned_history.append(compact_msg)
-                        else:
-                            pruned_history.append(m)
-                        continue
-
-                    # C. Compact older assistant tool calls (e.g. huge python scripts / commands already finished)
-                    tool_calls = getattr(m, "tool_calls", None) if not isinstance(m, dict) else m.get("tool_calls")
-                    if role == "assistant" and tool_calls:
-                        has_older_tc = any((tc.id if not isinstance(tc, dict) else tc.get("id")) in older_tool_ids for tc in tool_calls)
-                        if has_older_tc:
-                            compact_tc_list = []
-                            for tc in tool_calls:
-                                tc_id = tc.id if not isinstance(tc, dict) else tc.get("id")
-                                fn_name = getattr(tc.function, "name", "") if not isinstance(tc, dict) else tc.get("function", {}).get("name", "")
-                                raw_args = getattr(tc.function, "arguments", "{}") if not isinstance(tc, dict) else tc.get("function", {}).get("arguments", "{}")
-                                if tc_id in older_tool_ids:
-                                    try:
-                                        args_obj = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
-                                        if "code" in args_obj and len(str(args_obj["code"])) > 100:
-                                            args_obj["code"] = str(args_obj["code"])[:70] + "... [prior script truncated for token efficiency]"
-                                        elif "command" in args_obj and len(str(args_obj["command"])) > 100:
-                                            args_obj["command"] = str(args_obj["command"])[:70] + "... [prior command truncated for token efficiency]"
-                                        elif len(str(raw_args)) > 120:
-                                            args_obj = {"notice": "prior tool execution completed"}
-                                        compact_args_str = json.dumps(args_obj)
-                                    except Exception:
-                                        compact_args_str = "{}"
-                                else:
-                                    compact_args_str = raw_args
-
-                                compact_tc_list.append({
-                                    "id": tc_id,
-                                    "type": "function",
-                                    "function": {
-                                        "name": fn_name,
-                                        "arguments": compact_args_str
-                                    }
-                                })
-
-                            content = m.get("content") if isinstance(m, dict) else getattr(m, "content", None)
-                            if isinstance(content, str) and len(content) > 180:
-                                content = content[:140] + "... [truncated]"
-
-                            pruned_history.append({
-                                "role": "assistant",
-                                "content": content,
-                                "tool_calls": compact_tc_list
-                            })
-                            continue
-
-                    pruned_history.append(m)
-
+                pruned_history = self._build_cache_friendly_history(has_active_image=has_active_image, is_voice=is_voice)
                 text_only_history = list(pruned_history)
                 try:
-                    if has_active_image:
-                        active_client = self.client
-                        active_model = "google/gemini-3.1-pro-preview-high"
-                    else:
-                        active_client = self.client
-                        active_model = "deepseek-flash"
+                    active_client = self.client
+                    active_model, used_pro = self._pick_turn_model(
+                        has_active_image=has_active_image,
+                        prompt_text=text,
+                        loop_count=loop_count,
+                        consecutive_error_turns=consecutive_error_turns,
+                        pro_turns_used=pro_turns_used,
+                    )
+                    if used_pro:
+                        pro_turns_used += 1
 
                     try:
                         messages_for_api = self._sanitize_messages_for_api(pruned_history)
-                        billing_tag = _build_live_billing_tag()
-                        if billing_tag:
-                            for rev_i in range(len(messages_for_api) - 1, -1, -1):
-                                if isinstance(messages_for_api[rev_i], dict) and messages_for_api[rev_i].get("role") == "user":
-                                    msg_copy = dict(messages_for_api[rev_i])
-                                    mc = msg_copy.get("content")
-                                    if isinstance(mc, str):
-                                        msg_copy["content"] = mc + billing_tag
-                                    elif isinstance(mc, list) and mc and isinstance(mc[0], dict) and mc[0].get("type") == "text":
-                                        new_list = [dict(part) if isinstance(part, dict) else part for part in mc]
-                                        new_list[0]["text"] = str(new_list[0].get("text", "")) + billing_tag
-                                        msg_copy["content"] = new_list
-                                    messages_for_api[rev_i] = msg_copy
-                                    break
-                        tools_to_pass = TOOLS
+                        _append_to_last_user(messages_for_api, _build_live_billing_tag())
+                        # --- update_plan mandate enforcement: nudge (max 2x) when a multi-step
+                        # run is already executing tools but still has no visible checklist. ---
+                        if (plan_nudge_count < 2 and loop_count > 1 and not self.current_plan
+                                and any(isinstance(t, dict) and (t.get("function", {}) or {}).get("name") == "update_plan"
+                                        for t in (active_tools or []))):
+                            plan_nudge_count += 1
+                            _append_to_last_user(messages_for_api, _PLAN_NUDGE)
+                        tools_to_pass = active_tools
                         create_kwargs = {
                             "model": active_model,
                             "messages": messages_for_api,
@@ -1612,14 +2689,45 @@ class Brain:
                         if is_voice:
                             create_kwargs["max_tokens"] = 768
 
-                        try:
-                            stream_res = active_client.chat.completions.create(**create_kwargs)
-                        except Exception as stream_opt_err:
-                            if "stream_options" in str(stream_opt_err).lower():
-                                create_kwargs.pop("stream_options", None)
+                        # Transient-failure retry: a single blip (stale balance read, 429,
+                        # gateway hiccup) must never surface in the chat as a canned error
+                        # reply. Retry up to 3 times with backoff before giving up.
+                        stream_res = None
+                        _last_stream_err = None
+                        for _attempt in range(3):
+                            try:
                                 stream_res = active_client.chat.completions.create(**create_kwargs)
-                            else:
-                                raise stream_opt_err
+                                _last_stream_err = None
+                                break
+                            except Exception as stream_opt_err:
+                                _emsg = str(stream_opt_err).lower()
+                                if "stream_options" in _emsg:
+                                    create_kwargs.pop("stream_options", None)
+                                    try:
+                                        stream_res = active_client.chat.completions.create(**create_kwargs)
+                                        _last_stream_err = None
+                                        break
+                                    except Exception as _inner:
+                                        stream_opt_err = _inner
+                                        _emsg = str(_inner).lower()
+                                _last_stream_err = stream_opt_err
+                                _transient = any(k in _emsg for k in (
+                                    "402", "payment required", "429", "rate limit", "rate_limit",
+                                    "too many requests", "insufficient_quota", "insufficient balance",
+                                    "500", "502", "503", "504", "overloaded", "service unavailable",
+                                    "bad gateway", "gateway timeout", "timeout", "timed out",
+                                    "connection", "remotely closed", "apiconnectionerror",
+                                    "temporarily", "try again",
+                                ))
+                                if (not _transient) or _attempt >= 2 or self.abort_flag:
+                                    break
+                                try:
+                                    import time as _time
+                                    _time.sleep(1.5 if _attempt == 0 else 4.0)
+                                except Exception:
+                                    pass
+                        if stream_res is None and _last_stream_err is not None:
+                            raise _last_stream_err
 
                         collected_content = ""
                         collected_reasoning = ""
@@ -1761,7 +2869,7 @@ class Brain:
 
                     active_client = self.client
                     active_model = "deepseek-flash"
-                    tools_to_pass = TOOLS
+                    tools_to_pass = active_tools
                     response = active_client.chat.completions.create(
                         model=active_model,
                         messages=text_only_history,
@@ -1822,280 +2930,158 @@ class Brain:
                             think_event["content"] = f"Planned action: `{tool_names}`"
                     self.notify_event_update()
                     
+                    parsed_calls = []
                     for tool_call in message.tool_calls:
-                        if self.abort_flag:
-                            self.abort_flag = False
-                            self._clean_aborted_history()
-                            self.current_status = ""
-                            self.clear_plan()
-                            return {"reply": "" if is_voice else "Stopped by user.", "aborted": True, "steps": steps_taken, "events": list(self.current_events), "plan": []}
-                        function_name = tool_call.function.name
+                        fn_n = tool_call.function.name
                         try:
-                            args = json.loads(tool_call.function.arguments)
+                            args_d = json.loads(tool_call.function.arguments)
                         except json.JSONDecodeError:
-                            args = {}
-                            
-                        tool_event = {"id": event_id, "type": "command", "status": "running", "content": f"{function_name}({json.dumps(args)})", "start_time": time.time()}
-                        self.current_events.append(tool_event)
+                            args_d = {}
+                        parsed_calls.append((tool_call, fn_n, args_d))
+
+                    # Prepare UI command events in exact model order
+                    tool_events = []
+                    for tool_call, fn_n, args_d in parsed_calls:
+                        ev = {"id": event_id, "type": "command", "status": "running", "content": f"{fn_n}({json.dumps(args_d)})", "start_time": time.time()}
+                        self.current_events.append(ev)
+                        tool_events.append(ev)
                         event_id += 1
-                            
-                        if function_name == "close_voice_assistant":
-                            self.current_status = "Closing Voice Assistant..."
-                            self.current_command = "close_voice_assistant"
-                            self.notify_event_update()
-                            self.should_close_voice = True
-                            steps_taken.append("Closed voice assistant")
-                            result = "Voice assistant will close."
-                        elif function_name == "open_workspace_chatbox":
-                            p = args.get("prompt", "")
-                            self.current_status = "Opening Workspace Chatbox..."
-                            self.current_command = "open_workspace_chatbox"
-                            self.notify_event_update()
-                            try:
-                                import server
-                                server.trigger_open_chat(p)
-                                result = "Workspace chatbox opened and prompt submitted successfully."
-                            except Exception as e:
-                                result = f"Error opening chatbox: {e}"
-                            steps_taken.append("Opened workspace chatbox")
-                            self.current_status = "Workspace chatbox opened"
-                            self.notify_event_update()
-                        elif function_name == "execute_bash_command":
-                            cmd = args.get("command", "")
-                            self.current_status = "Executing command..." if is_voice else f"Running: {cmd[:55]}{'...' if len(cmd) > 55 else ''}"
-                            self.current_command = "" if is_voice else cmd
-                            self.notify_event_update()
-                            t_cmd0 = time.time()
-                            result = execute_bash_command(cmd)
-                            cmd_dur = round(time.time() - t_cmd0, 2)
-                            self.current_status = "Action completed" if is_voice else f"Ran: {cmd[:45]} ({cmd_dur}s)"
-                            self.notify_event_update()
-                            steps_taken.append(f"Executed command: {cmd}")
-                        elif function_name == "execute_python_code":
-                            code_raw = args.get("code", "").strip()
-                            code_snippet = code_raw.split("\n")[0][:45] if code_raw else "python"
-                            self.current_status = "Running calculation..." if is_voice else f"Running: {code_snippet}..."
-                            self.current_command = "" if is_voice else code_snippet
-                            self.notify_event_update()
-                            t_py0 = time.time()
-                            result = execute_python_code(args.get("code", ""))
-                            py_dur = round(time.time() - t_py0, 2)
-                            self.current_status = "Calculation completed" if is_voice else f"Ran Python ({py_dur}s)"
-                            self.notify_event_update()
-                            steps_taken.append(f"Executed Python code")
-                        elif function_name == "save_to_memory":
-                            self.current_status = f"Saving rule to memory..."
-                            self.current_command = "save_to_memory"
-                            self.notify_event_update()
-                            result = save_to_memory(args.get("fact_or_rule", ""))
-                            steps_taken.append(f"Saved to memory: {args.get('fact_or_rule', '')}")
-                        elif function_name == "remove_from_memory":
-                            self.current_status = f"Forgetting rule from memory..."
-                            self.current_command = "remove_from_memory"
-                            self.notify_event_update()
-                            result = remove_from_memory(args.get("fact_or_rule", ""))
-                            steps_taken.append(f"Removed from memory: {args.get('fact_or_rule', '')}")
-                        elif function_name == "update_settings":
-                            self.current_status = f"Updating app settings..."
-                            self.current_command = "update_settings"
-                            self.notify_event_update()
-                            result = update_settings(
-                                ai_tone=args.get("ai_tone"),
-                                tts_enabled=args.get("tts_enabled"),
-                                tts_voice=args.get("tts_voice"),
-                                tts_speed=args.get("tts_speed"),
-                                sudo_password=args.get("sudo_password")
-                            )
-                            steps_taken.append(f"Updated settings: {result}")
-                        elif function_name == "generate_image":
-                            self.current_status = f"Generating Image..."
-                            self.current_command = f"generate_image: {args.get('prompt', '')[:40]}"
-                            self.notify_event_update()
-                            result = generate_image(args.get("prompt", ""))
-                            steps_taken.append(f"Generated image.")
-                        elif function_name == "remove_image_background":
-                            self.current_status = f"Processing image cutout..."
-                            self.current_command = "remove_image_background"
-                            self.notify_event_update()
-                            result = remove_image_background(args.get("image_path_or_url", ""), args.get("output_path"))
-                            steps_taken.append(f"Processed image background cutout.")
-                        elif function_name == "smart_action_router":
-                            app_n = args.get("app_name", "")
-                            act = args.get("action", "")
-                            payl = args.get("payload", "")
-                            self.current_status = f"Automating {app_n}..." if is_voice else f"Automating {app_n}: {act}"
-                            self.current_command = "" if is_voice else f"{app_n} -> {act}"
-                            self.notify_event_update()
-                            t_ar0 = time.time()
-                            result = smart_action_router(app_n, act, payl)
-                            ar_dur = round(time.time() - t_ar0, 2)
-                            self.current_status = f"Automating {app_n} completed" if is_voice else f"Done: {app_n} {act} ({ar_dur}s)"
-                            self.notify_event_update()
-                            steps_taken.append(f"Smart Routed action for {app_n}: {act}")
-                        elif function_name == "log_failed_action":
-                            desc = args.get("action_description", "")
-                            rsn = args.get("reason", "")
-                            self.current_status = f"Logging failed action pattern..."
-                            result = log_failed_action(desc, rsn)
-                            steps_taken.append(f"Logged failed action pattern: {desc}")
-                        elif function_name == "execute_batched_perception_action":
-                            app_n = args.get("app_name", "")
-                            exp_t = args.get("expected_text", "")
-                            act_k = args.get("action_keys", "enter")
-                            self.current_status = f"Batched perception for {app_n}..."
-                            result = execute_batched_perception_action(app_n, exp_t, act_k)
-                            steps_taken.append(f"Executed batched perception for {app_n}")
-                        elif function_name == "click_screen_element":
-                            t_text = args.get("target_text", "")
-                            btn = args.get("button", "left")
-                            clks = args.get("clicks", 1)
-                            app_n = args.get("app_name", "")
-                            self.current_status = f"Clicking '{t_text}' on screen..."
-                            self.current_command = f"click_screen_element({t_text})"
-                            self.notify_event_update()
-                            result = click_screen_element(t_text, button=btn, clicks=clks, app_name=app_n)
-                            steps_taken.append(f"Clicked screen element '{t_text}'")
-                        elif function_name == "execute_category_task":
-                            cat = args.get("category", "")
-                            payl_json = args.get("payload_json", "{}")
-                            self.current_status = f"Executing Category Executor: {cat}..."
-                            result = execute_category_task(cat, payl_json)
-                            steps_taken.append(f"Executed category executor for {cat}")
-                        elif function_name == "fast_browser_surf":
-                            act = args.get("action", "search")
-                            q_or_u = args.get("query_or_url", "")
-                            steps = args.get("interaction_steps", [])
-                            self.current_status = f"Searching web: {q_or_u[:35]}..." if act == "search" else f"Browsing {act}: {q_or_u[:35]}..."
-                            self.current_command = f"fast_browser_surf({act})"
-                            self.notify_event_update()
-                            t_surf0 = time.time()
-                            prof = args.get("profile_name", "default")
-                            ch = args.get("channel")
-                            result = fast_browser_surf(act, q_or_u, steps, profile_name=prof, channel=ch)
-                            surf_dur = round(time.time() - t_surf0, 2)
-                            self.current_status = f"Web {act} completed ({surf_dur}s)" if not is_voice else "Web task completed"
-                            self.notify_event_update()
-                            steps_taken.append(f"Fast browser surf ({act}): {q_or_u}")
-                        elif function_name == "get_session_history":
-                            import json, os, re as _re
-                            target_sid = args.get("session_id") or getattr(self, "current_session_id", None)
-                            list_all = args.get("list_all_sessions", False)
-                            msg_limit = args.get("limit")
 
-                            _hist_base = os.path.dirname(os.path.abspath(__file__))
-                            _hist_data = os.environ.get("TILUX_USER_DATA_DIR") or _hist_base
-                            chat_file = os.path.join(_hist_data, "chat_sessions.json")
-                            if not os.path.exists(chat_file):
-                                chat_file = os.path.join(_hist_base, "chat_sessions.json")
-                            sessions_data = []
-                            if os.path.exists(chat_file):
-                                try:
-                                    with open(chat_file, "r", encoding="utf-8") as f:
-                                        sessions_data = json.load(f)
-                                except Exception as e:
-                                    sessions_data = []
-
-                            if list_all:
-                                if not sessions_data:
-                                    result = "No saved chat sessions found."
-                                else:
-                                    lines = ["All Saved Chat Sessions:"]
-                                    for idx, s in enumerate(sessions_data, 1):
-                                        sid = s.get("id", "unknown")
-                                        stitle = s.get("title", "Untitled")
-                                        sts = s.get("timestamp", "")
-                                        scount = len(s.get("messages", []))
-                                        marker = " (ACTIVE)" if sid == target_sid else ""
-                                        lines.append(f"{idx}. ID: {sid} | Title: \"{stitle}\" | {scount} msgs | Time: {sts}{marker}")
-                                    result = "\n".join(lines)
-                                steps_taken.append("Listed all chat sessions from disk")
-                            else:
-                                target_session = None
-                                if target_sid:
-                                    for s in sessions_data:
-                                        if s.get("id") == target_sid:
-                                            target_session = s
-                                            break
-                                if not target_session and sessions_data:
-                                    # Fallback to the most recently updated session
-                                    target_session = max(sessions_data, key=lambda x: x.get("updated_at_ts", 0))
-
-                                if target_session:
-                                    msgs = target_session.get("messages", [])
-                                    if msg_limit and isinstance(msg_limit, int) and msg_limit > 0:
-                                        msgs = msgs[:msg_limit]
-                                    log_lines = []
-                                    for idx, m in enumerate(msgs, 1):
-                                        sender = m.get("sender", "Unknown").upper()
-                                        raw_text = (m.get("text") or "").strip()
-                                        clean_text = _re.sub(r'\n*<system_context>.*?</system_context>', '', raw_text, flags=_re.DOTALL).strip()
-                                        snippet = clean_text[:350] + ("..." if len(clean_text) > 350 else "")
-                                        log_lines.append(f"[{idx}] {sender}: {snippet}")
-                                    sid_str = target_session.get("id", "current")
-                                    result = f"Ground Truth Session History for '{sid_str}' ({len(msgs)} total messages, oldest first):\n\n" + ("\n".join(log_lines) if log_lines else "Session has no messages.")
-                                    steps_taken.append(f"Loaded ground-truth history from disk for {sid_str} ({len(msgs)} msgs)")
-                                else:
-                                    # In-memory buffer fallback
-                                    log_lines = []
-                                    turn = 0
-                                    for h_msg in self.history:
-                                        role = h_msg.get("role", "") if isinstance(h_msg, dict) else getattr(h_msg, "role", "")
-                                        if role == "system": continue
-                                        content = h_msg.get("content", "") if isinstance(h_msg, dict) else getattr(h_msg, "content", "")
-                                        if isinstance(content, list):
-                                            content = " ".join(p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text")
-                                        if not isinstance(content, str): content = str(content)
-                                        content = _re.sub(r'\n*<system_context>.*?</system_context>', '', content, flags=_re.DOTALL).strip()
-                                        turn += 1
-                                        label = "USER" if role == "user" else "TILUX"
-                                        snippet = content[:300] + ("..." if len(content) > 300 else "")
-                                        log_lines.append(f"[{turn}] {label}: {snippet}")
-                                    result = "In-memory session buffer:\n\n" + ("\n".join(log_lines) if log_lines else "No messages yet.")
-                                    steps_taken.append("Read in-memory session buffer")
-                        elif function_name == "load_dev_workflow":
-                            self.current_status = "Loading development workflow..."
-                            self.current_command = "load_dev_workflow"
-                            self.notify_event_update()
-                            result = load_dev_workflow()
-                            steps_taken.append("Loaded software development workflow")
-                        elif function_name == "fetch_design_blueprint":
-                            p_name = args.get("project_name", "tilux_project")
-                            d_spec = args.get("design_spec", "")
-                            self.current_status = f"Acquiring design blueprint for {p_name}..."
-                            self.current_command = f"fetch_design_blueprint({p_name})"
-                            self.notify_event_update()
-                            result = fetch_design_blueprint(p_name, d_spec)
-                            steps_taken.append(f"Fetched design blueprint for {p_name}")
-                        elif function_name == "update_plan":
-                            self.set_plan(args.get("steps") or [])
-                            if tool_event in self.current_events:
-                                self.current_events.remove(tool_event)
-                            self.current_status = "Updated execution plan"
-                            self.notify_event_update()
-                            result = "Plan checklist updated cleanly."
-                        else:
-                            result = "Error: Unknown tool."
-                            steps_taken.append(f"Attempted unknown tool: {function_name}")
-                        
-                        tool_event["status"] = "completed"
-                        if "start_time" in tool_event:
-                            dur = round(time.time() - tool_event["start_time"], 1)
-                            tool_event["duration"] = f"{dur}s"
-                        res_summary = str(result).strip()
-                        if len(res_summary) > 250:
-                            res_summary = res_summary[:250] + "..."
-                        tool_event["content"] = sanitize_text(f"**Command:** `{function_name}`\n\n```\n{res_summary}\n```")
-                        self.current_status = "Analyzing results..."
+                    # Run independent read-only batches concurrently for faster multi-file inspection
+                    all_parallel_safe = len(parsed_calls) > 1 and all(self._is_parallel_safe_tool(fn_n, args_d) for _, fn_n, args_d in parsed_calls)
+                    batch_outcomes = [None] * len(parsed_calls)
+                    if all_parallel_safe:
+                        self.current_status = "Inspecting workspace in parallel..."
                         self.notify_event_update()
-                            
-                        # Append the result of the tool execution
+                        with ThreadPoolExecutor(max_workers=min(4, len(parsed_calls))) as pool:
+                            futs = {
+                                idx: pool.submit(self._dispatch_tool, fn_n, args_d, is_voice)
+                                for idx, (_, fn_n, args_d) in enumerate(parsed_calls)
+                            }
+                            for idx, fut in futs.items():
+                                if self.abort_flag:
+                                    break
+                                batch_outcomes[idx] = fut.result()
+                    else:
+                        for idx, (tc_obj, fn_n, args_d) in enumerate(parsed_calls):
+                            if self.abort_flag:
+                                break
+                            if fn_n == "execute_bash_command":
+                                cmd_preview = str(args_d.get("command", ""))
+                                self.current_status = "Executing command..." if is_voice else f"Running: {cmd_preview[:55]}{'...' if len(cmd_preview) > 55 else ''}"
+                                self.current_command = "" if is_voice else cmd_preview
+                            elif fn_n == "delegate_codebase_scan":
+                                goal_preview = str(args_d.get("goal", "")).strip()
+                                self.current_status = "Subagent exploring the codebase..."
+                                self.current_command = "" if is_voice else f"subagent: {goal_preview[:120]}"
+                            elif fn_n == "review_and_verify":
+                                self.current_status = "Subagent reviewing the code..."
+                                self.current_command = "" if is_voice else "subagent: review"
+                            elif fn_n in ("repo_map", "search_code", "read_file_lines", "patch_file"):
+                                self.current_status = f"{fn_n.replace('_', ' ').title()}..."
+                                self.current_command = fn_n
+                            elif fn_n != "update_plan":
+                                self.current_status = f"Running {fn_n}..."
+                                self.current_command = "" if is_voice else fn_n
+                            self.notify_event_update()
+                            self._sub_event_ctx = {"parent": tool_events[idx]} if fn_n in ("delegate_codebase_scan", "review_and_verify") else {}
+                            batch_outcomes[idx] = self._dispatch_tool(fn_n, args_d, is_voice)
+                            self._sub_event_ctx = {}
+
+                    if self.abort_flag:
+                        self.abort_flag = False
+                        self._clean_aborted_history()
+                        self.current_status = ""
+                        self.clear_plan()
+                        return {"reply": "" if is_voice else "Stopped by user.", "aborted": True, "steps": steps_taken, "events": list(self.current_events), "plan": []}
+
+                    turn_has_mutation_or_progress = False
+                    turn_all_errors = True
+                    for idx, (tool_call, fn_n, args_d) in enumerate(parsed_calls):
+                        result, step_lbl, status_msg = batch_outcomes[idx]
+                        res_str = str(result or "")
+                        tool_event = tool_events[idx]
+
+                        if fn_n == "update_plan" and tool_event in self.current_events:
+                            self.current_events.remove(tool_event)
+                            turn_has_mutation_or_progress = True
+                        else:
+                            tool_event["status"] = "completed"
+                            if "start_time" in tool_event:
+                                tool_event["duration"] = f"{round(time.time() - tool_event['start_time'], 1)}s"
+                            res_summary = res_str.strip()
+                            if len(res_summary) > 1500:
+                                res_summary = res_summary[:1500] + "..."
+                            tool_event["content"] = sanitize_text(f"**Command:** `{fn_n}`\n\n```\n{res_summary}\n```")
+
+                        if step_lbl:
+                            steps_taken.append(step_lbl)
+                        if status_msg:
+                            self.current_status = status_msg
+
+                        # Detect error vs meaningful progress
+                        res_low = res_str.strip().lower()
+                        is_err = res_low.startswith(("error:", "failed", "syntax error", "security alert", "authentication required")) or '"status": "error"' in res_low
+                        if not is_err:
+                            turn_all_errors = False
+                        if fn_n in ("patch_file", "execute_bash_command", "execute_python_code", "smart_action_router", "click_screen_element", "generate_image", "remove_image_background") and not is_err:
+                            turn_has_mutation_or_progress = True
+
+                        # Stagnation / repeating-loop detection
+                        fp = fingerprint_tool_call(fn_n, args_d, res_str)
+                        signature_counts[fp] = signature_counts.get(fp, 0) + 1
+                        recent_signatures.append(fp)
+                        if len(recent_signatures) > 8:
+                            recent_signatures.pop(0)
+
+                        # Live checklist sync (auto-tick + stale reminder)
+                        try:
+                            plan_note = self._sync_plan_progress(fn_n, args_d, res_str, is_err)
+                            if plan_note:
+                                res_str += "\n\n" + plan_note
+                        except Exception as _ps_ex:
+                            print(f"[Plan Sync Error] {_ps_ex}")
+
+                        if signature_counts[fp] == 2:
+                            res_str += "\n\n[LOOP WARNING: This exact call just produced the exact same output. Switch strategy or ask the user instead of repeating.]"
+                        elif signature_counts[fp] >= 3:
+                            watchdog_reason = f"Stopped automatic loop after 3 identical repeats of `{fn_n}` with no new progress."
+
                         self.history.append({
                             "role": "tool",
                             "tool_call_id": tool_call.id,
-                            "name": function_name,
-                            "content": str(result)
+                            "name": fn_n,
+                            "content": res_str
                         })
-                    
+
+                    self.current_status = "Analyzing results..."
+                    self.notify_event_update()
+
+                    # Check oscillation A -> B -> A -> B
+                    if not watchdog_reason and len(recent_signatures) >= 4:
+                        if recent_signatures[-4] == recent_signatures[-2] and recent_signatures[-3] == recent_signatures[-1] and recent_signatures[-1] != recent_signatures[-2]:
+                            watchdog_reason = "Detected an alternating retry loop (repeating the same 2 failing/non-advancing actions). Pausing to report the blocker."
+
+                    if turn_all_errors:
+                        consecutive_error_turns += 1
+                    else:
+                        consecutive_error_turns = 0
+
+                    if turn_has_mutation_or_progress:
+                        no_progress_turns = 0
+                    else:
+                        no_progress_turns += 1
+
+                    if consecutive_error_turns >= 3 and not watchdog_reason:
+                        watchdog_reason = "Stopped after 3 consecutive failing turns without recovery."
+                    elif no_progress_turns == 7 and self.history and isinstance(self.history[-1], dict):
+                        self.history[-1]["content"] = str(self.history[-1].get("content", "")) + "\n\n[FOCUS NOTICE: Several read-only turns elapsed without action. Make the next edit/action or answer the user now.]"
+                    elif no_progress_turns >= 10 and not watchdog_reason:
+                        watchdog_reason = "Stopped after 10 consecutive inspection turns with no action or edit."
+
+                    if watchdog_reason:
+                        break
+
                     # Restart thinking for the next loop
                     think_event = {"id": event_id, "type": "think", "status": "running", "start_time": time.time()}
                     self.current_events.append(think_event)
@@ -2136,24 +3122,27 @@ class Brain:
 
 
             
-            # If we exit the while loop, we hit the max_loops limit
+            # If we exit the while loop early (watchdog/spend checkpoint/safety limit)
             if think_event and isinstance(think_event, dict):
                 think_event["status"] = "completed"
             self.current_status = "Summarizing progress..."
-            
-            # Force the model to summarize its progress instead of returning a generic error
+
+            stop_reason = watchdog_reason or "Reached the safety execution limit without finishing."
             summary_alert = {
-                "role": "user", 
-                "content": "SYSTEM ALERT: You have reached your execution loop limit. You MUST stop trying to use tools immediately. Please generate a final text response summarizing exactly what you were able to accomplish so far, what is remaining, and ask the user how to proceed."
+                "role": "user",
+                "content": (
+                    f"SYSTEM ALERT: {stop_reason} Stop calling tools immediately. "
+                    "Summarize clearly what succeeded, the exact blocker/reason execution stopped, and concrete next options for the user."
+                )
             }
-            summary_history = list(pruned_history) + [summary_alert]
-            
+            summary_history = self._build_cache_friendly_history(has_active_image=False, is_voice=is_voice) + [summary_alert]
+
             summary_response = self.client.chat.completions.create(
                 model="deepseek-flash",
                 messages=summary_history,
-                tools=None # No tools allowed, force text response
+                tools=None
             )
-            
+
             if hasattr(summary_response, 'usage') and summary_response.usage:
                 p_tok = getattr(summary_response.usage, 'prompt_tokens', 0) or 0
                 c_tok = getattr(summary_response.usage, 'completion_tokens', 0) or 0
@@ -2164,18 +3153,28 @@ class Brain:
                 raw_cost = getattr(summary_response.usage, 'cost', None)
                 from usage_tracker import usage_tracker
                 usage_tracker.record_usage(
-                    p_tok, 
-                    c_tok, 
+                    p_tok,
+                    c_tok,
                     model="deepseek-flash",
                     raw_cost=raw_cost,
                     cache_hit_tokens=cache_hit_tok,
                     cache_miss_tokens=cache_miss_tok
                 )
 
-            reply = sanitize_text(summary_response.choices[0].message.content or "I reached my internal loop limit trying to solve this. Please check what I did and guide me!")
+            if self.current_plan:
+                paused_plan = []
+                for step in self.current_plan:
+                    st_copy = dict(step)
+                    if st_copy.get("status") == "in_progress":
+                        st_copy["status"] = "failed"
+                    paused_plan.append(st_copy)
+                self.current_plan = paused_plan
+                self.notify_plan_update()
+
+            reply = sanitize_text(summary_response.choices[0].message.content or stop_reason)
             self.history.append({"role": "assistant", "content": reply})
-            
-            return {"reply": reply, "steps": steps_taken, "events": list(self.current_events), "close_voice_assistant": getattr(self, "should_close_voice", False)}
+
+            return {"reply": reply, "steps": steps_taken, "events": list(self.current_events), "plan": list(self.current_plan), "close_voice_assistant": getattr(self, "should_close_voice", False)}
                     
         except Exception as e:
             if think_event and isinstance(think_event, dict):
