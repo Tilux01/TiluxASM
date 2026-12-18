@@ -20,6 +20,85 @@ load_dotenv()
 
 import platform
 import re
+import hashlib
+
+
+_SCAN_BRIEF_CACHE = {}
+_SCAN_BRIEF_CACHE_MAX = 24
+_SCAN_SKIP_DIRS = {
+    ".git", "node_modules", "__pycache__", "venv", ".venv", "dist", "build",
+    ".next", ".Tilux", "vosk-model", "site-packages", ".mypy_cache", ".pytest_cache",
+}
+
+
+def _dir_fingerprint(root_dir: str, limit: int = 4000) -> str:
+    h = hashlib.md5()
+    seen = 0
+    for dirpath, dirnames, filenames in os.walk(root_dir):
+        dirnames[:] = sorted(d for d in dirnames if d not in _SCAN_SKIP_DIRS and not d.startswith("."))
+        for fn in sorted(filenames):
+            if fn.startswith(".") or fn.endswith((".pyc", ".log", ".tmp", ".swp")):
+                continue
+            p = os.path.join(dirpath, fn)
+            try:
+                st = os.stat(p)
+            except OSError:
+                continue
+            h.update(f"{p}|{st.st_mtime_ns}|{st.st_size}".encode("utf-8", "replace"))
+            seen += 1
+            if seen >= limit:
+                return h.hexdigest()
+    return h.hexdigest()
+
+
+def _scan_cache_key(root_dir: str, goal: str) -> tuple:
+    norm_goal = " ".join(str(goal or "").strip().lower().split())
+    return (root_dir, hashlib.md5(norm_goal.encode("utf-8", "replace")).hexdigest(), _dir_fingerprint(root_dir))
+
+
+_SCAN_CACHE_DIR = os.path.join(os.path.expanduser("~"), "Documents", "tilux-tools", ".tilux-scan-cache")
+_SCAN_CACHE_PER_DIR = 8
+
+
+def _scan_cache_file(root_dir: str) -> str:
+    tag = hashlib.md5(str(root_dir).encode("utf-8", "replace")).hexdigest()
+    return os.path.join(_SCAN_CACHE_DIR, f"scan-{tag}.json")
+
+
+def _scan_cache_disk_get(cache_key: tuple) -> str:
+    root_dir, goal_hash, fingerprint = cache_key
+    try:
+        with open(_scan_cache_file(root_dir), "r", encoding="utf-8") as fh:
+            entries = json.load(fh)
+    except Exception:
+        return ""
+    if not isinstance(entries, list):
+        return ""
+    for entry in entries:
+        if isinstance(entry, dict) and entry.get("goal") == goal_hash and entry.get("fp") == fingerprint:
+            return str(entry.get("brief") or "")
+    return ""
+
+
+def _scan_cache_disk_put(cache_key: tuple, text: str) -> None:
+    root_dir, goal_hash, fingerprint = cache_key
+    path = _scan_cache_file(root_dir)
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            entries = json.load(fh)
+        if not isinstance(entries, list):
+            entries = []
+    except Exception:
+        entries = []
+    entries = [e for e in entries if not (isinstance(e, dict) and e.get("goal") == goal_hash)]
+    entries.append({"goal": goal_hash, "fp": fingerprint, "brief": text, "ts": int(time.time())})
+    try:
+        os.makedirs(_SCAN_CACHE_DIR, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(entries[-_SCAN_CACHE_PER_DIR:], fh)
+    except Exception:
+        pass
+
 
 class _SerializableFunction:
     def __init__(self, name: str, arguments: str):
@@ -2133,6 +2212,21 @@ class Brain:
         if not self.client:
             return "Error: Brain client unavailable for subagent scan."
         target_dir = os.path.abspath(os.path.expanduser(root_dir or "."))
+        cache_key = _scan_cache_key(target_dir, goal)
+        cached_brief = _SCAN_BRIEF_CACHE.get(cache_key) or _scan_cache_disk_get(cache_key)
+        if cached_brief:
+            _SCAN_BRIEF_CACHE[cache_key] = cached_brief
+            self._sub_event_push("cache hit: repo unchanged, reusing prior brief")
+            return cached_brief
+
+        def _cache_brief(text):
+            _SCAN_BRIEF_CACHE.pop(cache_key, None)
+            _SCAN_BRIEF_CACHE[cache_key] = text
+            while len(_SCAN_BRIEF_CACHE) > _SCAN_BRIEF_CACHE_MAX:
+                _SCAN_BRIEF_CACHE.pop(next(iter(_SCAN_BRIEF_CACHE)))
+            _scan_cache_disk_put(cache_key, text)
+            return text
+
         scan_tools = [t for t in TOOLS if t.get("function", {}).get("name") in ("repo_map", "search_code", "read_file_lines")]
         sub_msgs = [
             {
@@ -2177,7 +2271,7 @@ class Brain:
                 tcs = getattr(msg, "tool_calls", None)
                 if not tcs:
                     self._sub_event_push("brief ready")
-                    return compact_output(sanitize_text(msg.content or "Scan completed."), max_chars=6000, label="scan_brief")
+                    return _cache_brief(compact_output(sanitize_text(msg.content or "Scan completed."), max_chars=6000, label="scan_brief"))
 
                 sub_msgs.append({"role": "assistant", "content": msg.content or "", "tool_calls": [
                     {"id": tc.id or f"sc_{i}", "type": "function", "function": {"name": tc.function.name, "arguments": tc.function.arguments or "{}"}}
@@ -2211,7 +2305,7 @@ class Brain:
             except Exception as ex:
                 return f"Subagent scan error: {ex}"
         self._sub_event_push("step limit reached - using last read as brief")
-        return compact_output(str(sub_msgs[-1].get("content", "Scan step limit reached.")), 6000, "scan_brief")
+        return _cache_brief(compact_output(str(sub_msgs[-1].get("content", "Scan step limit reached.")), 6000, "scan_brief"))
 
     def _run_code_reviewer_subagent(self, root_dir: str = ".", goal: str = "") -> str:
         """
