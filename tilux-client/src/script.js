@@ -1952,6 +1952,51 @@ document.addEventListener('DOMContentLoaded', () => {
 
     let _latestDownloadUrl = '';
 
+    window.showVersionGate = function(gate, downloadUrl) {
+        let overlay = document.getElementById('version-gate-overlay');
+        if (!overlay) {
+            overlay = document.createElement('div');
+            overlay.id = 'version-gate-overlay';
+            overlay.style.cssText = 'position:fixed;inset:0;z-index:2147483000;display:flex;align-items:center;justify-content:center;padding:24px;background:rgba(9,9,11,0.94);backdrop-filter:blur(8px);';
+            overlay.innerHTML = `<div style="width:100%;max-width:470px;background:#18181b;border:1px solid #3f3f46;border-radius:16px;padding:26px;box-shadow:0 24px 60px rgba(0,0,0,0.6);">
+                <div style="display:flex;align-items:center;gap:10px;margin-bottom:14px;">
+                    <i class="fa-solid fa-circle-exclamation" style="color:#f59e0b;font-size:18px;"></i>
+                    <strong style="color:#fafafa;font-size:16px;">Update Required</strong>
+                </div>
+                <div id="version-gate-message" style="color:#d4d4d8;font-size:13.5px;line-height:1.55;margin-bottom:8px;"></div>
+                <div id="version-gate-version" style="color:#71717a;font-size:12px;margin-bottom:20px;"></div>
+                <div style="display:flex;gap:10px;">
+                    <button id="version-gate-download" style="flex:1;background:#fafafa;color:#18181b;border:none;border-radius:10px;padding:11px 16px;font-size:13.5px;font-weight:600;cursor:pointer;">Download Update</button>
+                    <button id="version-gate-retry" style="background:transparent;color:#a1a1aa;border:1px solid #3f3f46;border-radius:10px;padding:11px 16px;font-size:13.5px;cursor:pointer;">Retry</button>
+                </div>
+            </div>`;
+            document.body.appendChild(overlay);
+            const dlBtn = document.getElementById('version-gate-download');
+            const retryBtn = document.getElementById('version-gate-retry');
+            if (dlBtn) dlBtn.onclick = () => {
+                const url = overlay.dataset.url || 'https://github.com/Tilux01/TiluxASM/releases/latest';
+                if (url) _latestDownloadUrl = url;
+                if (typeof window.openUpdateDownload === 'function' && _latestDownloadUrl) window.openUpdateDownload();
+                else window.open(url, '_blank');
+            };
+            if (retryBtn) retryBtn.onclick = async () => {
+                const res = await fetch('http://127.0.0.1:8932/api/version_gate?force=1', { cache: 'no-store' }).catch(() => null);
+                const fresh = res && res.ok ? await res.json().catch(() => null) : null;
+                if (fresh && !fresh.blocked) {
+                    overlay.remove();
+                    showToast('This version is active again.', 'success');
+                } else {
+                    showToast('Still blocked. Update to continue using Tilux ASM.', 'info');
+                }
+            };
+        }
+        overlay.dataset.url = downloadUrl || '';
+        const msgEl = document.getElementById('version-gate-message');
+        const verEl = document.getElementById('version-gate-version');
+        if (msgEl) msgEl.textContent = gate.message || 'This build of Tilux ASM is retired. Download the latest version to continue.';
+        if (verEl) verEl.textContent = `Installed v${gate.current_version || ''}` + (gate.min_supported ? ` - minimum supported v${gate.min_supported}` : '');
+    };
+
     window.renderSystemNoticesUI = function(summary) {
         if (!summary || typeof summary !== 'object') return;
         const badge = document.getElementById('settings-notifier-badge');
@@ -1981,6 +2026,11 @@ document.addEventListener('DOMContentLoaded', () => {
                 updBanner.style.display = 'none';
                 _latestDownloadUrl = '';
             }
+        }
+
+        const gate = summary.version_gate || {};
+        if (gate.blocked) {
+            window.showVersionGate(gate, upd.download_url || `https://github.com/Tilux01/TiluxASM/releases/latest`);
         }
 
         const health = summary.health || {};
@@ -2145,6 +2195,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     setTimeout(() => { loadSystemNotices(false); }, 3500);
+    setInterval(() => { loadSystemNotices(false); }, 300000);
 
     window.fetchQrPair = async function() {
         try {

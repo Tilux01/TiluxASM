@@ -2407,6 +2407,76 @@ def check_latest_release(force: bool = False) -> dict:
         return fallback
 
 
+_VERSION_GATE_TTL = 60
+_VERSION_GATE_CACHE = {"checked_at": 0.0, "data": None}
+
+
+def check_version_gate(force: bool = False) -> dict:
+    """Read the admin kill switch from RTDB. Fail-open: any error means not blocked."""
+    import re as _re
+    now_ts = time.time()
+    with _NOTICES_LOCK:
+        cached = _VERSION_GATE_CACHE["data"]
+        if not force and cached and (now_ts - _VERSION_GATE_CACHE["checked_at"]) < _VERSION_GATE_TTL:
+            return dict(cached)
+    base = os.getenv("TILUX_VERSIONS_URL", "https://tiluxasm-default-rtdb.firebaseio.com/app_versions.json").strip()
+    result = {
+        "blocked": False,
+        "current_version": APP_VERSION,
+        "min_supported": "",
+        "message": "",
+        "status": "offline",
+    }
+    try:
+        import urllib.request
+        import urllib.parse
+        url = base
+        try:
+            with open(USER_PERSONAL_FILE) as _pf:
+                token = str((json.load(_pf) or {}).get("idToken") or "").strip()
+        except Exception:
+            token = ""
+        if token:
+            url = base + ("&" if "?" in base else "?") + "auth=" + urllib.parse.quote(token)
+        req = urllib.request.Request(url, headers={"User-Agent": "Tilux-ASM-VersionGate"})
+        with urllib.request.urlopen(req, timeout=4.0) as resp:
+            data = json.loads(resp.read().decode("utf-8")) or {}
+        policy = data.get("policy") or {}
+        releases = data.get("releases") or {}
+        min_supported = str(policy.get("min_supported") or "").strip().lstrip("v")
+        enforce = bool(policy.get("enforce_min"))
+        message = str(policy.get("message") or "").strip()
+        key = "v" + _re.sub(r"[^0-9A-Za-z]+", "-", str(APP_VERSION)).strip("-")
+        rec = releases.get(key) or {}
+        if not isinstance(rec, dict):
+            rec = {}
+        blocked = bool(rec.get("blocked"))
+        if not blocked and enforce and min_supported:
+            try:
+                blocked = _parse_semver(APP_VERSION) < _parse_semver(min_supported)
+            except Exception:
+                blocked = False
+        if blocked and not message:
+            message = str(rec.get("message") or "").strip()
+        if blocked and not message:
+            message = "This build of Tilux ASM is retired. Download the latest version to continue."
+        result = {
+            "blocked": blocked,
+            "current_version": APP_VERSION,
+            "min_supported": min_supported,
+            "message": message if blocked else "",
+            "status": "ok",
+        }
+    except Exception:
+        if cached:
+            return dict(cached)
+        return result
+    with _NOTICES_LOCK:
+        _VERSION_GATE_CACHE["checked_at"] = now_ts
+        _VERSION_GATE_CACHE["data"] = result
+    return dict(result)
+
+
 def _build_notices_summary(fetch_remote: bool = False, force_remote: bool = False) -> dict:
     pub_url = get_public_url()
     ww_engine = getattr(wake_word, "wake_engine", None)
@@ -2451,6 +2521,7 @@ def _build_notices_summary(fetch_remote: bool = False, force_remote: bool = Fals
         "unread_count": unread,
         "has_alert": bool(upd.get("has_update") or has_error or unread > 0),
         "update_info": upd,
+        "version_gate": check_version_gate(force=force_remote),
         "health": {
             "ai_service": ai_state,
             "wake_word": ww_state,
@@ -2460,6 +2531,13 @@ def _build_notices_summary(fetch_remote: bool = False, force_remote: bool = Fals
         },
         "notices": notices_list,
     }
+
+
+@app.route("/api/version_gate", methods=["GET"])
+def get_version_gate_api():
+    if not is_direct_localhost() and not verify_request_auth():
+        return jsonify({"error": "Unauthorized"}), 401
+    return jsonify(check_version_gate(force=request.args.get("force") == "1"))
 
 
 @app.route("/api/system_notices", methods=["GET"])
