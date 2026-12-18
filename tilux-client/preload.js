@@ -7,6 +7,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
     openChatWithPrompt: (prompt) => ipcRenderer.send('open-chat-with-prompt', prompt),
     restartAppAndServer: () => ipcRenderer.send('restart-app-and-server'),
     getAppVersion: () => ipcRenderer.invoke('get-app-version'),
+    getBootFailure: () => ipcRenderer.invoke('get-boot-failure'),
+    onBackendBootFailure: (callback) => {
+        if (typeof callback === 'function') {
+            ipcRenderer.on('backend-boot-failure', (_event, payload) => callback(payload));
+        }
+    },
     downloadAndOpenUpdate: (url) => ipcRenderer.invoke('download-and-open-update', url),
     onUpdateDownloadProgress: (callback) => {
         if (typeof callback === 'function') {

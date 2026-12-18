@@ -1889,11 +1889,14 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     };
 
+    let _sysStatsFailCount = 0;
     async function fetchSystemStats() {
         if (document.hidden) return;
         try {
             const res = await fetch('http://127.0.0.1:8932/api/system');
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
             const data = await res.json();
+            _sysStatsFailCount = 0;
             document.getElementById('cpu-val').innerText = `${data.cpu.toFixed(1)}%`;
             document.getElementById('cpu-fill').style.width = `${data.cpu}%`;
             document.getElementById('ram-val').innerText = `${data.ram.toFixed(1)}%`;
@@ -1915,7 +1918,13 @@ document.addEventListener('DOMContentLoaded', () => {
                 list.innerHTML = "<li>No processes found.</li>";
             }
         } catch (e) {
-            
+            _sysStatsFailCount += 1;
+            if (_sysStatsFailCount >= 2) {
+                const list = document.getElementById('process-list');
+                if (list) {
+                    list.innerHTML = '<li style="color:#f87171;">Backend offline - click Reboot System or check startup log.</li>';
+                }
+            }
         }
     }
 
@@ -3655,5 +3664,95 @@ window.restartServerAndApp = async function() {
         }
     }, 800);
 };
+
+window.showBackendBootFailure = function(info) {
+    if (!info) return;
+    const existing = document.getElementById('boot-failure-panel');
+    if (existing) existing.remove();
+
+    const panel = document.createElement('div');
+    panel.id = 'boot-failure-panel';
+    panel.setAttribute('role', 'alert');
+    panel.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:99999;padding:14px 18px;background:#1f0a0c;border-bottom:2px solid #ef4444;color:#fecaca;font-family:inherit;font-size:13px;line-height:1.5;box-shadow:0 10px 30px rgba(0,0,0,0.5);max-height:52vh;overflow:auto;';
+
+    const title = document.createElement('div');
+    title.textContent = 'The local engine did not start, so the chat cannot answer yet';
+    title.style.cssText = 'font-weight:700;font-size:14px;color:#fff;margin-bottom:6px;';
+    panel.appendChild(title);
+
+    const list = document.createElement('ul');
+    list.style.cssText = 'margin:0 0 10px 18px;padding:0;list-style:disc;';
+    (info.hints || []).forEach((hint) => {
+        const li = document.createElement('li');
+        li.textContent = hint;
+        list.appendChild(li);
+    });
+    panel.appendChild(list);
+
+    if (info.logTail) {
+        const details = document.createElement('details');
+        details.style.cssText = 'margin-bottom:10px;';
+        const summary = document.createElement('summary');
+        summary.textContent = 'Show engine startup log';
+        summary.style.cssText = 'cursor:pointer;color:#fca5a5;user-select:none;';
+        const pre = document.createElement('pre');
+        pre.textContent = info.logTail;
+        pre.style.cssText = 'margin:8px 0 0;padding:10px;background:#0b0507;border:1px solid #7f1d1d;border-radius:8px;font-size:11px;line-height:1.45;white-space:pre-wrap;word-break:break-word;color:#f8d7da;max-height:220px;overflow:auto;';
+        details.appendChild(summary);
+        details.appendChild(pre);
+        panel.appendChild(details);
+    }
+
+    const row = document.createElement('div');
+    row.style.cssText = 'display:flex;gap:8px;flex-wrap:wrap;';
+
+    const copyBtn = document.createElement('button');
+    copyBtn.textContent = 'Copy details';
+    copyBtn.style.cssText = 'padding:6px 12px;border-radius:8px;border:1px solid #ef4444;background:transparent;color:#fecaca;cursor:pointer;font-size:12px;';
+    copyBtn.onclick = async () => {
+        const text = [...(info.hints || []), '', info.logTail || '', info.reportPath ? `Report file: ${info.reportPath}` : ''].join('\n');
+        try {
+            await navigator.clipboard.writeText(text);
+            copyBtn.textContent = 'Copied';
+        } catch (_) {
+            copyBtn.textContent = 'Copy failed';
+        }
+        setTimeout(() => { copyBtn.textContent = 'Copy details'; }, 1800);
+    };
+
+    const retryBtn = document.createElement('button');
+    retryBtn.textContent = 'Restart engine';
+    retryBtn.style.cssText = 'padding:6px 12px;border-radius:8px;border:none;background:#ef4444;color:#fff;cursor:pointer;font-size:12px;font-weight:600;';
+    retryBtn.onclick = () => {
+        if (window.electronAPI && window.electronAPI.restartAppAndServer) {
+            window.electronAPI.restartAppAndServer();
+        } else {
+            window.location.reload();
+        }
+    };
+
+    const closeBtn = document.createElement('button');
+    closeBtn.textContent = 'Dismiss';
+    closeBtn.style.cssText = 'padding:6px 12px;border-radius:8px;border:1px solid rgba(255,255,255,0.25);background:transparent;color:#fecaca;cursor:pointer;font-size:12px;';
+    closeBtn.onclick = () => panel.remove();
+
+    row.appendChild(retryBtn);
+    row.appendChild(copyBtn);
+    row.appendChild(closeBtn);
+    panel.appendChild(row);
+
+    document.body.appendChild(panel);
+};
+
+(function watchBackendBoot() {
+    if (!window.electronAPI) return;
+    const show = (info) => { if (info) window.showBackendBootFailure(info); };
+    if (typeof window.electronAPI.onBackendBootFailure === 'function') {
+        window.electronAPI.onBackendBootFailure(show);
+    }
+    if (typeof window.electronAPI.getBootFailure === 'function') {
+        window.electronAPI.getBootFailure().then(show).catch(() => {});
+    }
+})();
 
 

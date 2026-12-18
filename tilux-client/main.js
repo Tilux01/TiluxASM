@@ -1,6 +1,7 @@
 const { app, BrowserWindow, ipcMain, Notification, nativeImage, Menu, shell, nativeTheme, Tray } = require('electron');
 const path = require('path');
 const fs = require('fs');
+const os = require('os');
 const { spawn, exec } = require('child_process');
 const { sendOtpEmail, verifyOtpLocally } = require('./mailer');
 
@@ -118,8 +119,8 @@ function syncBackendCode(src, dest) {
             }
 
             if (entry.isDirectory()) {
-                // If it's the standalone Python runtime, do not re-copy once already extracted
-                if (entry.name === 'runtime' && fs.existsSync(destPath)) {
+                // Standalone Python runtime executes directly from resourcesBackend/runtime; never copy or follow symlinks into userData
+                if (entry.name === 'runtime') {
                     continue;
                 }
                 syncBackendCode(srcPath, destPath);
@@ -175,6 +176,125 @@ function findSystemPython() {
     return 'python';
 }
 
+let bootFailure = null;
+
+function detectGlibcVersion() {
+    if (process.platform !== 'linux') return null;
+    try {
+        const out = require('child_process').execSync('ldd --version', { encoding: 'utf-8', timeout: 4000, stdio: ['ignore', 'pipe', 'ignore'] });
+        const m = out.match(/(\d+\.\d+)\s*$/m) || out.match(/(\d+\.\d+)/);
+        return m ? m[1] : null;
+    } catch (_) {
+        return null;
+    }
+}
+
+function readLogTail(filePath, maxLines) {
+    try {
+        if (!fs.existsSync(filePath)) return '';
+        const buf = fs.readFileSync(filePath);
+        const slice = buf.slice(Math.max(0, buf.length - 80000)).toString('utf-8');
+        return slice.split(/\r?\n/).slice(-maxLines).join('\n').trim();
+    } catch (_) {
+        return '';
+    }
+}
+
+function buildBootDiagnosis(backendCwd, pyExe, script) {
+    const logPath = backendCwd ? path.join(backendCwd, 'backend_startup.log') : '';
+    const logTail = logPath ? readLogTail(logPath, 60) : '';
+    const glibc = detectGlibcVersion();
+    const hints = [];
+
+    if (/version `?GLIBC_|GLIBC_[0-9.]+.*not found/i.test(logTail)) {
+        hints.push(`The compiled engine modules need a newer system C library (glibc) than this Linux install provides${glibc ? ` (detected glibc ${glibc})` : ''}. Ubuntu 22.04 or newer, Linux Mint 21 or newer, or Debian 12 or newer are required.`);
+    }
+    const modMatch = logTail.match(/(?:ModuleNotFoundError|ImportError):\s*([^\r\n]+)/i);
+    if (modMatch) {
+        hints.push(`The local Python engine could not load a required module (${modMatch[1].trim()}). Reinstall or update Tilux so all engine files and dependencies are unpacked.`);
+    }
+    if (/No such file or directory/i.test(logTail) && /python/i.test(logTail)) {
+        hints.push('The bundled Python interpreter could not be started. Reinstall the app, or install python3 and run it from a terminal to see the error.');
+    }
+    if (/EACCES|Permission denied/i.test(logTail)) {
+        hints.push('The app is not allowed to read or execute its own files. Check the permissions of the installation folder and of the app data folder.');
+    }
+    if (/Address already in use|EADDRINUSE/i.test(logTail)) {
+        hints.push('Another program is already listening on port 8932. Close it, or quit any other running copy of Tilux, then retry.');
+    }
+    if (!logTail) {
+        hints.push('The backend never wrote anything to its startup log, which means it could not be launched at all.');
+    }
+    if (!hints.length) {
+        hints.push('The backend stopped before it could answer on its local port. The last lines of its log are shown below.');
+    }
+
+    const lines = [
+        'Tilux ASM backend startup failure report',
+        `when: ${new Date().toISOString()}`,
+        `app version: ${app.getVersion()}`,
+        `platform: ${process.platform} ${os.release()} (${process.arch})`,
+        `glibc: ${glibc || 'n/a'}`,
+        `electron: ${process.versions.electron}`,
+        `interpreter: ${pyExe || 'unknown'}`,
+        `server script: ${script || 'unknown'}`,
+        `working dir: ${backendCwd || 'unknown'}`,
+        '',
+        'Findings:',
+        ...hints.map(h => `- ${h}`),
+        '',
+        'Last 60 log lines:',
+        logTail || '(empty)'
+    ];
+    const report = lines.join('\n');
+    let reportPath = '';
+    try {
+        reportPath = path.join(backendCwd || app.getPath('userData'), 'startup_diagnosis.txt');
+        fs.writeFileSync(reportPath, report, 'utf-8');
+    } catch (_) {}
+    return { hints, logTail, glibc, reportPath, platform: process.platform, interpreter: pyExe || '' };
+}
+
+function resolveBundledPython(resourcesBackend) {
+    if (!resourcesBackend) return null;
+    const candidates = process.platform === 'win32'
+        ? [path.join(resourcesBackend, 'runtime', 'python.exe')]
+        : [
+            path.join(resourcesBackend, 'runtime', 'bin', 'python3'),
+            path.join(resourcesBackend, 'runtime', 'bin', 'python3.11')
+        ];
+    for (const cand of candidates) {
+        if (fs.existsSync(cand)) {
+            if (process.platform !== 'win32') {
+                try { fs.chmodSync(cand, 0o755); } catch (_) {}
+            }
+            return cand;
+        }
+    }
+    return null;
+}
+
+function buildBackendEnv(backendCwd, resourcesBackend) {
+    const customEnv = Object.assign({}, process.env, {
+        TILUX_USER_DATA_DIR: backendCwd,
+        TILUX_RESOURCES_DIR: resourcesBackend,
+        TILUX_APP_VERSION: app.getVersion(),
+        PYTHONPATH: app.isPackaged
+            ? [backendCwd, resourcesBackend, path.join(resourcesBackend, 'executors')].filter(Boolean).join(path.delimiter)
+            : (process.env.PYTHONPATH || '')
+    });
+    if (app.isPackaged) {
+        delete customEnv.PYTHONHOME;
+        if (process.platform === 'linux') {
+            const bundledLibDir = path.join(resourcesBackend, 'runtime', 'lib');
+            customEnv.LD_LIBRARY_PATH = process.env.LD_LIBRARY_PATH
+                ? `${bundledLibDir}${path.delimiter}${process.env.LD_LIBRARY_PATH}`
+                : bundledLibDir;
+        }
+    }
+    return customEnv;
+}
+
 async function setupAndRunBackend() {
     let script, pyExe, backendCwd;
 
@@ -196,11 +316,9 @@ async function setupAndRunBackend() {
         }
 
         // Check for cross-platform pre-bundled standalone runtime
-        const bundledPython = process.platform === 'win32'
-            ? path.join(resourcesBackend, 'runtime', 'python.exe')
-            : path.join(resourcesBackend, 'runtime', 'bin', 'python3');
+        const bundledPython = resolveBundledPython(resourcesBackend);
 
-        if (fs.existsSync(bundledPython)) {
+        if (bundledPython) {
             console.log(`[Tilux] Pre-bundled standalone Python runtime found: ${bundledPython}`);
             pyExe = bundledPython;
             script = fs.existsSync(path.join(backendCwd, 'server.py')) 
@@ -317,22 +435,12 @@ async function setupAndRunBackend() {
         });
     };
 
+    let childExited = false;
     const isRunning = await checkBackendRunning();
     if (!isRunning) {
         const spawnArgs = script ? [script] : [];
         const resourcesBackend = path.join(process.resourcesPath || '', 'backend');
-        const customEnv = Object.assign({}, process.env, {
-            TILUX_USER_DATA_DIR: backendCwd,
-            TILUX_RESOURCES_DIR: resourcesBackend,
-            TILUX_APP_VERSION: app.getVersion(),
-            PYTHONPATH: app.isPackaged 
-                ? `${backendCwd}${path.delimiter}${resourcesBackend}${path.delimiter}${process.env.PYTHONPATH || ''}` 
-                : (process.env.PYTHONPATH || '')
-        });
-        if (app.isPackaged && process.platform === 'linux') {
-            const bundledLibDir = path.join(resourcesBackend, 'runtime', 'lib');
-            customEnv.LD_LIBRARY_PATH = `${bundledLibDir}${path.delimiter}${process.env.LD_LIBRARY_PATH || ''}`;
-        }
+        const customEnv = buildBackendEnv(backendCwd, resourcesBackend);
         // Write persistent startup logs to userData/backend/backend_startup.log (rotate above 1.5MB)
         const logFilePath = path.join(backendCwd, 'backend_startup.log');
         const oldLogPath = path.join(backendCwd, 'backend_startup.log.old');
@@ -378,14 +486,17 @@ async function setupAndRunBackend() {
             console.log('Python backend spawned successfully (detached, survives shell exit).');
             if (logStream) logStream.write(`Spawned PID: ${pyProc.pid} (detached)\n`);
             pyProc.on('error', (err) => {
+                childExited = true;
                 console.error('Failed to spawn Python process:', err);
                 if (logStream) logStream.write(`[ERROR] ${err.stack || err.message}\n`);
             });
             pyProc.on('close', (code) => {
+                childExited = true;
                 console.log(`Python process closed with code ${code}`);
                 if (logStream) logStream.write(`[CLOSE] Process exited with code ${code}\n`);
             });
         } catch (e) {
+            childExited = true;
             console.error('Process spawn exception:', e);
             if (logStream) logStream.write(`[EXCEPTION] ${e.stack || e.message}\n`);
         }
@@ -393,7 +504,7 @@ async function setupAndRunBackend() {
         console.log('Python backend is already running on port 8932. Reusing active process.');
     }
 
-    // Wait until backend is healthy and responding on port 8932 (up to 25 seconds)
+    // Wait until backend is healthy and responding on port 8932 (up to 25 seconds), failing fast if child crashed
     const startTime = Date.now();
     let backendReady = false;
     while (Date.now() - startTime < 25000) {
@@ -401,11 +512,26 @@ async function setupAndRunBackend() {
             backendReady = true;
             break;
         }
+        if (childExited) {
+            await new Promise(r => setTimeout(r, 200));
+            if (await checkBackendRunning()) {
+                backendReady = true;
+            }
+            break;
+        }
         await new Promise(r => setTimeout(r, 600));
     }
     
     if (!backendReady) {
         console.warn('Backend did not respond on port 8932 within timeout. Loading UI...');
+        bootFailure = buildBootDiagnosis(backendCwd, pyExe, script);
+        console.warn('Backend boot diagnosis:', bootFailure.hints.join(' | '));
+        console.warn('Diagnosis report:', bootFailure.reportPath);
+        if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('backend-boot-failure', bootFailure);
+        }
+    } else {
+        bootFailure = null;
     }
 
     if (mainWindow) {
@@ -880,25 +1006,25 @@ ipcMain.on('restart-app-and-server', () => {
 
     const backendCwd = app.isPackaged ? path.join(app.getPath('userData'), 'backend') : path.join(__dirname, '..');
     const resourcesBackend = path.join(process.resourcesPath || '', 'backend');
-    const bundledPython = process.platform === 'win32'
-        ? path.join(resourcesBackend, 'runtime', 'python.exe')
-        : path.join(resourcesBackend, 'runtime', 'bin', 'python3');
+    const bundledPython = resolveBundledPython(resourcesBackend);
     const venvPython = process.platform === 'win32'
         ? path.join(backendCwd, 'venv', 'Scripts', 'python.exe')
         : path.join(backendCwd, 'venv', 'bin', 'python3');
 
     let pyExe = process.platform === 'win32' ? 'python' : 'python3';
-    if (app.isPackaged && fs.existsSync(bundledPython)) {
+    if (app.isPackaged && bundledPython) {
         pyExe = bundledPython;
     } else if (fs.existsSync(venvPython)) {
         pyExe = venvPython;
     }
 
     const restartScript = path.join(backendCwd, 'restart_server.py');
+    const customEnv = buildBackendEnv(backendCwd, resourcesBackend);
     try {
         const { spawn } = require('child_process');
         spawn(pyExe, [restartScript, '--app-dir', backendCwd, '--no-wait'], {
             cwd: backendCwd,
+            env: customEnv,
             detached: true,
             stdio: 'ignore',
             windowsHide: true
@@ -912,6 +1038,8 @@ ipcMain.on('restart-app-and-server', () => {
 });
 
 ipcMain.handle('get-app-version', () => app.getVersion());
+
+ipcMain.handle('get-boot-failure', () => bootFailure);
 
 function _isAllowedUpdateHost(hostname) {
     const h = String(hostname || '').toLowerCase();

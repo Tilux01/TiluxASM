@@ -28,7 +28,7 @@ jobs:
       - name: Verify Python, JS, JSON & Workflow Schemas
         shell: bash
         run: |
-          python -m py_compile server.py brain.py actions.py sfdcr.py voice.py wake_word.py usage_tracker.py cloud_bridge.py vault.py tunnel_manager.py mac_permissions.py os_protocols.py restart_server.py autostart.py history_manager.py executors/browser_executor.py
+          python -m py_compile server.py brain.py actions.py workspace_tools.py sfdcr.py voice.py wake_word.py usage_tracker.py cloud_bridge.py vault.py tunnel_manager.py mac_permissions.py os_protocols.py restart_server.py autostart.py history_manager.py executors/browser_executor.py
           node --check tilux-client/src/script.js tilux-client/main.js tilux-client/preload.js tilux-client/mailer.js static/script.js
           if [ -f tilux_mobile_web/script.js ]; then node --check tilux_mobile_web/script.js; fi
           python -c "import json, plistlib; json.load(open('tilux-client/package.json')); json.load(open('database.rules.json')); plistlib.load(open('tilux-client/build/entitlements.mac.plist', 'rb'))"
@@ -41,7 +41,7 @@ jobs:
       fail-fast: false
       matrix:
         # Build native installers for Windows x64, Apple Silicon (arm64), Intel Mac (x64), and Linux amd64
-        os: [windows-latest, macos-latest, macos-15-intel, ubuntu-latest]
+        os: [windows-latest, macos-latest, macos-15-intel, ubuntu-22.04]
 
     steps:
       - name: Checkout Code
@@ -60,7 +60,7 @@ jobs:
           fi
           python -m pip install --upgrade pip nuitka
           pip install -r requirements.txt || true
-          for mod in brain.py sfdcr.py vault.py credentials.py actions.py cloud_bridge.py usage_tracker.py reflex_router.py os_protocols.py os_protocol.py mac_permissions.py executors/file_executor.py executors/media_executor.py executors/messaging_executor.py executors/browser_executor.py; do
+          for mod in workspace_tools.py brain.py sfdcr.py vault.py credentials.py actions.py cloud_bridge.py usage_tracker.py reflex_router.py os_protocols.py os_protocol.py mac_permissions.py executors/file_executor.py executors/media_executor.py executors/messaging_executor.py executors/browser_executor.py; do
             if [ -f "$mod" ]; then
               out_dir="$(dirname "$mod")"
               python -m nuitka --module "$mod" --enable-plugin=anti-bloat --output-dir="$out_dir"
@@ -165,7 +165,7 @@ jobs:
 
           # 4. Strict verification: ensure binary exists and no plaintext .py or .pyc remains in dist
           proprietary_modules = [
-              "brain", "sfdcr", "vault", "credentials", "actions", "cloud_bridge",
+              "workspace_tools", "brain", "sfdcr", "vault", "credentials", "actions", "cloud_bridge",
               "usage_tracker", "reflex_router", "os_protocols", "os_protocol",
               "mac_permissions",
               "executors/file_executor",
@@ -260,7 +260,7 @@ jobs:
           cp -f /c/Windows/System32/vcomp140*.dll tilux_engine_dist/runtime/ || true
 
       - name: Download & Bundle Standalone Python Runtime (Linux)
-        if: matrix.os == 'ubuntu-latest'
+        if: startsWith(matrix.os, 'ubuntu')
         shell: bash
         run: |
           mkdir -p tilux_engine_dist/runtime
@@ -310,6 +310,18 @@ jobs:
           chmod +x tilux_engine_dist/cloudflared || true
           chmod +x tilux_engine_dist/runtime/bin/* || true
 
+      - name: Verify Bundled Engine Imports (All OS)
+        shell: bash
+        run: |
+          mkdir -p tmp_smoke
+          if [ -f "tilux_engine_dist/runtime/python.exe" ]; then
+            TILUX_USER_DATA_DIR="tmp_smoke" ./tilux_engine_dist/runtime/python.exe -c "import os, sys; os.environ['TILUX_USER_DATA_DIR']=os.path.abspath('tmp_smoke'); sys.path.insert(0, os.path.abspath('tilux_engine_dist')); sys.path.insert(1, os.path.abspath('tilux_engine_dist/executors')); import flask, flask_cors, psutil, openai, workspace_tools, actions, brain, os_protocols, usage_tracker, cloud_bridge, memory, executors.browser_executor; print('Windows bundled engine imports OK')"
+          else
+            export LD_LIBRARY_PATH="$PWD/tilux_engine_dist/runtime/lib:${LD_LIBRARY_PATH:-}"
+            TILUX_USER_DATA_DIR="$PWD/tmp_smoke" ./tilux_engine_dist/runtime/bin/python3 -c "import os, sys; sys.path.insert(0, os.path.abspath('tilux_engine_dist')); sys.path.insert(1, os.path.abspath('tilux_engine_dist/executors')); import flask, flask_cors, psutil, openai, workspace_tools, actions, brain, os_protocols, usage_tracker, cloud_bridge, memory, executors.browser_executor; print('Unix bundled engine imports OK')"
+          fi
+          rm -rf tmp_smoke
+
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
@@ -348,11 +360,11 @@ jobs:
         working-directory: ./tilux-client
 
       - name: Install Linux Build Dependencies (bsdtar for pacman)
-        if: matrix.os == 'ubuntu-latest'
+        if: startsWith(matrix.os, 'ubuntu')
         run: sudo apt-get update && sudo apt-get install -y libarchive-tools rpm
 
       - name: Build Electron App (Linux)
-        if: matrix.os == 'ubuntu-latest'
+        if: startsWith(matrix.os, 'ubuntu')
         run: npm run build:linux
         working-directory: ./tilux-client
 

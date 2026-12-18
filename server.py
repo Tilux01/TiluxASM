@@ -1237,7 +1237,10 @@ def voice_upload():
 
 import time
 
-last_net_io = psutil.net_io_counters()
+try:
+    last_net_io = psutil.net_io_counters()
+except Exception:
+    last_net_io = None
 last_net_time = time.time()
 _sys_stats_cache = {"ts": 0.0, "payload": None}
 _sys_stats_lock = threading.Lock()
@@ -1253,22 +1256,35 @@ def get_system_stats():
         if _sys_stats_cache["payload"] is not None and (now_mono - _sys_stats_cache["ts"]) < 2.5:
             return jsonify(_sys_stats_cache["payload"])
 
-    cpu = psutil.cpu_percent(interval=None)
-    ram = psutil.virtual_memory().percent
-    swap = psutil.swap_memory().percent
+    try:
+        cpu = psutil.cpu_percent(interval=None)
+    except Exception:
+        cpu = 0.0
+    try:
+        ram = psutil.virtual_memory().percent
+    except Exception:
+        ram = 0.0
+    try:
+        swap = psutil.swap_memory().percent
+    except Exception:
+        swap = 0.0
 
-    current_net_io = psutil.net_io_counters()
+    try:
+        current_net_io = psutil.net_io_counters()
+    except Exception:
+        current_net_io = None
     current_time = time.time()
     time_delta = current_time - last_net_time
 
-    if time_delta > 0:
-        download_speed = (current_net_io.bytes_recv - last_net_io.bytes_recv) / time_delta
-        upload_speed = (current_net_io.bytes_sent - last_net_io.bytes_sent) / time_delta
+    if time_delta > 0 and current_net_io is not None and last_net_io is not None:
+        download_speed = max(0, (current_net_io.bytes_recv - last_net_io.bytes_recv) / time_delta)
+        upload_speed = max(0, (current_net_io.bytes_sent - last_net_io.bytes_sent) / time_delta)
     else:
         download_speed = 0
         upload_speed = 0
 
-    last_net_io = current_net_io
+    if current_net_io is not None:
+        last_net_io = current_net_io
     last_net_time = current_time
 
     def format_bytes(b):
