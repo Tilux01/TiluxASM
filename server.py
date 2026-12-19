@@ -2,6 +2,7 @@ import os
 import sys
 import time
 import hmac
+import re
 
 # Guard headless Windows pythonw.exe / detached daemon launches where stdout/stderr may be None
 if sys.stdout is None:
@@ -369,7 +370,7 @@ def _on_wake_word(initial_phrase=""):
 
             first_turn = True
             awake_session_start = time.time()
-            MAX_AWAKE_IDLE_SECONDS = 25.0
+            MAX_AWAKE_IDLE_SECONDS = 45.0
 
             while not brain.abort_flag and is_voice_assistant_active:
                 if my_proc and my_proc.poll() is not None:
@@ -491,6 +492,7 @@ def _on_wake_word(initial_phrase=""):
                     print("[Server] Voice assistant close requested by AI.")
                     break
 
+                awake_session_start = time.time()
                 time.sleep(0.15)
                 WIDGET_STATE["main_text"] = "Listening..."
         finally:

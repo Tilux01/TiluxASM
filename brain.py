@@ -21,6 +21,7 @@ load_dotenv()
 import platform
 import re
 import hashlib
+import time
 
 
 _SCAN_BRIEF_CACHE = {}
