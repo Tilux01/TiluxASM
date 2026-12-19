@@ -239,7 +239,7 @@ class WakeWordEngine:
             "okay looks", "okay lux", "ok looks", "ok lux",
             "telly looks", "telly lux", "tilly looks", "tilly lux", "tilley looks",
             "d looks", "dee looks", "dee lux", "dee locks",
-            "t luks", "t look", "t lex", "t lax", "t lix",
+            "t luks", "t look", "t lex", "t lax", "t lix", "two weeks"
         ]
 
     def check_trigger(self, text: str) -> bool:
@@ -482,8 +482,8 @@ class WakeWordEngine:
                                     last_growth = cont_start
                                     while self.is_running and not self.is_paused:
                                         now_t = time.time()
-                                        max_wait = 1.8 if best_trailing else 0.35
-                                        idle_wait = 0.42 if best_trailing else 0.30
+                                        max_wait = 1.8 if best_trailing else 0.22
+                                        idle_wait = 0.42 if best_trailing else 0.18
                                         if (now_t - cont_start) >= max_wait or (now_t - last_growth) >= idle_wait:
                                             break
                                         try:

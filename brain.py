@@ -1211,8 +1211,10 @@ class Brain:
             default_headers["X-Tilux-Id-Token"] = id_token
         
         self.client = OpenAI(
-            api_key=api_key, 
+            api_key=api_key,
             base_url=base_url,
+            timeout=90.0,
+            max_retries=1,
             default_headers=default_headers
         )
         

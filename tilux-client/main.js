@@ -504,10 +504,10 @@ async function setupAndRunBackend() {
         console.log('Python backend is already running on port 8932. Reusing active process.');
     }
 
-    // Wait until backend is healthy and responding on port 8932 (up to 25 seconds), failing fast if child crashed
+    // Wait until backend is healthy and responding on port 8932 (up to 45 seconds), failing fast if child crashed
     const startTime = Date.now();
     let backendReady = false;
-    while (Date.now() - startTime < 25000) {
+    while (Date.now() - startTime < 45000) {
         if (await checkBackendRunning()) {
             backendReady = true;
             break;
@@ -801,34 +801,32 @@ app.whenReady().then(async () => {
 
     const isWidgetMode = process.argv.includes('--widget');
     if (isWidgetMode) {
-        // We still need to call the IPC handler logic we defined below, so we just trigger it internally
-        // But the IPC handler doesn't exist until the event is fired, so let's extract the wake window logic
+        // Standalone wake orb spawned by an already-running server.py
         createWakeWindow();
     } else {
         createWindow();
-    }
-    
-    try {
-        await setupAndRunBackend();
-        
-        // Save the executable path to settings so the pure-background Python daemon 
-        // knows how to launch the widget when compiled for Windows/Mac
-        let settingsPath;
-        if (app.isPackaged) {
-            settingsPath = path.join(app.getPath('userData'), 'backend', 'settings.json');
-        } else {
-            settingsPath = path.join(__dirname, '..', 'settings.json');
+        try {
+            await setupAndRunBackend();
+
+            // Save the executable path to settings so the pure-background Python daemon
+            // knows how to launch the widget when compiled for Windows/Mac
+            let settingsPath;
+            if (app.isPackaged) {
+                settingsPath = path.join(app.getPath('userData'), 'backend', 'settings.json');
+            } else {
+                settingsPath = path.join(__dirname, '..', 'settings.json');
+            }
+
+            if (fs.existsSync(settingsPath)) {
+                try {
+                    const settings = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+                    settings.frontend_executable = app.isPackaged ? process.execPath : 'npm';
+                    fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 4));
+                } catch(e) {}
+            }
+        } catch (e) {
+            console.error("Backend setup failed:", e);
         }
-        
-        if (fs.existsSync(settingsPath)) {
-            try {
-                const settings = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
-                settings.frontend_executable = app.isPackaged ? process.execPath : 'npm';
-                fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 4));
-            } catch(e) {}
-        }
-    } catch (e) {
-        console.error("Backend setup failed:", e);
     }
 
     app.on('activate', () => {

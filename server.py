@@ -38,14 +38,21 @@ if sys.version_info < (3, 11):
 try:
     import flask
     import flask_cors
+    import flask_socketio
     import psutil
     import openai
+    import dotenv
 except ImportError as e:
-    print(f"Missing dependency detected: {e}. Auto-installing from requirements.txt...")
     req_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "requirements.txt")
-    subprocess.run([sys.executable, "-m", "pip", "install", "-r", req_path])
-    print("Dependencies installed successfully. Restarting server...")
-    os.execv(sys.executable, [sys.executable] + sys.argv)
+    is_packaged_runtime = bool(os.environ.get("TILUX_RESOURCES_DIR"))
+    if not is_packaged_runtime and os.path.isfile(req_path):
+        print(f"Missing dependency detected: {e}. Auto-installing from requirements.txt...", flush=True)
+        res = subprocess.run([sys.executable, "-m", "pip", "install", "-r", req_path])
+        if res.returncode == 0:
+            print("Dependencies installed successfully. Restarting server...", flush=True)
+            os.execv(sys.executable, [sys.executable] + sys.argv)
+    print(f"[Server CRITICAL] Missing required Python dependency: {e}", flush=True)
+    sys.exit(1)
 
 # Configure Playwright browsers path if compiled with Nuitka
 if "__compiled__" in globals():
@@ -275,15 +282,16 @@ def _on_wake_word(initial_phrase=""):
         clean_initial = ""
     initial_phrase = clean_initial
 
-    # Generate full wake greeting based on configured AI tone if no trailing phrase
-    wake_greeting = ""
-    if not initial_phrase:
-        wake_greeting = brain.generate_wake_acknowledgment()
-    
     import subprocess
     import threading
     settings = load_settings()
     exe_path = settings.get("frontend_executable", "npm")
+    tts_on = bool(settings.get("tts_enabled", True))
+
+    # Generate wake greeting only when voice TTS output is enabled and no trailing command exists
+    wake_greeting = ""
+    if not initial_phrase and tts_on:
+        wake_greeting = brain.generate_wake_acknowledgment()
     
     WIDGET_STATE = {
         "main_text": initial_phrase if initial_phrase else ("Speaking..." if wake_greeting else "Listening..."),
@@ -575,7 +583,9 @@ def get_status():
     return jsonify({
         "status": getattr(brain, "current_status", "Thinking..."),
         "events": getattr(brain, "current_events", []),
-        "plan": getattr(brain, "current_plan", [])
+        "plan": getattr(brain, "current_plan", []),
+        "is_processing": bool(getattr(brain, "is_processing", False)),
+        "session_id": getattr(brain, "current_session_id", None)
     })
 
 @app.route("/api/settings", methods=["GET", "POST"])
@@ -1370,10 +1380,18 @@ socketio = SocketIO(
     app,
     cors_allowed_origins="*",
     async_mode="threading",
-    ping_timeout=60,
+    ping_timeout=120,
     ping_interval=25,
     max_http_buffer_size=10000000
 )
+
+
+def _safe_socketio_emit(event: str, payload, **kwargs):
+    """Emit a Socket.IO event without letting transient disconnect/transport errors abort brain execution."""
+    try:
+        socketio.emit(event, payload, **kwargs)
+    except Exception:
+        pass
 
 
 import os
@@ -1594,12 +1612,13 @@ def _is_socket_authorized(token_override=None, require_token_if_provided=True):
 @socketio.on("connect")
 def handle_connect():
     global connected_clients
-    connected_clients += 1
     sid = getattr(request, "sid", None)
-    if is_direct_localhost() and sid:
-        with paired_sids_lock:
+    with paired_sids_lock:
+        connected_clients += 1
+        if is_direct_localhost() and sid:
             paired_sids.add(sid)
             local_ui_sids.add(sid)
+    if is_direct_localhost() and sid:
         join_room("paired_clients")
         join_room("local_ui")
     emit("status", {"message": "Connected to Tilux Remote Gateway"})
@@ -1607,10 +1626,10 @@ def handle_connect():
 @socketio.on("disconnect")
 def handle_disconnect():
     global connected_clients
-    connected_clients = max(0, connected_clients - 1)
     sid = getattr(request, "sid", None)
-    if sid:
-        with paired_sids_lock:
+    with paired_sids_lock:
+        connected_clients = max(0, connected_clients - 1)
+        if sid:
             paired_sids.discard(sid)
             local_ui_sids.discard(sid)
 
@@ -1682,7 +1701,7 @@ def handle_remote_prompt(data):
     sid = history_manager.add_message(session_id, "User", prompt_text)
 
     def run_task():
-        socketio.emit("agent_status", {"status": "Thinking..."}, to=client_sid)
+        _safe_socketio_emit("agent_status", {"status": "Thinking...", "session_id": sid}, room="paired_clients")
         saved_files = []
         if raw_attachments:
             import uuid, base64, tempfile
@@ -1737,8 +1756,8 @@ def handle_remote_prompt(data):
         history_manager.add_message(sid, "AI", reply_text, events=result.get("events", []), worked_for=worked_for)
         result["session_id"] = sid
         result["requested_by"] = client_sid
-        socketio.emit("agent_reply", result, to=client_sid)
-        socketio.emit("history_list", history_manager.list_sessions(), room="paired_clients")
+        _safe_socketio_emit("agent_reply", result, room="paired_clients")
+        _safe_socketio_emit("history_list", history_manager.list_sessions(), room="paired_clients")
 
     threading.Thread(target=run_task, daemon=True).start()
 
@@ -1880,15 +1899,15 @@ def on_brain_event_update(events, status, session_id=None):
         if th:
             WIDGET_STATE["thought_text"] = th.replace("—", "-").replace("–", "-")
         emit_widget_state()
-    socketio.emit("agent_events", {"events": events, "status": status, "session_id": session_id}, room="paired_clients")
+    _safe_socketio_emit("agent_events", {"events": events, "status": status, "session_id": session_id}, room="paired_clients")
 
 
 def on_brain_token_stream(text, delta, session_id=None):
-    socketio.emit("agent_token", {"text": text, "delta": delta, "session_id": session_id}, room="paired_clients")
+    _safe_socketio_emit("agent_token", {"text": text, "delta": delta, "session_id": session_id}, room="paired_clients")
 
 
 def on_brain_plan_update(steps, session_id=None):
-    socketio.emit("agent_plan", {"steps": steps or [], "session_id": session_id}, room="paired_clients")
+    _safe_socketio_emit("agent_plan", {"steps": steps or [], "session_id": session_id}, room="paired_clients")
 
 
 brain.on_event_update = on_brain_event_update
@@ -2600,7 +2619,10 @@ if __name__ == "__main__":
         except Exception:
             pass
 
-    psutil.cpu_percent(interval=0.1)
+    try:
+        psutil.cpu_percent(interval=0.1)
+    except Exception:
+        pass
     usage_tracker.socketio = socketio
     # Sync wallet balance from Cloud state on startup in case of mobile top-up or local wipe
     threading.Thread(target=usage_tracker.sync_from_cloud, args=(HOST_ID,), daemon=True).start()

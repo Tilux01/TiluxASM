@@ -62,7 +62,7 @@
     "deb": {
       "depends": [
         "libportaudio2",
-        "libasound2",
+        "libasound2t64 | libasound2",
         "xdotool",
         "scrot",
         "wmctrl"

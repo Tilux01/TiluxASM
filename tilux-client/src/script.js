@@ -81,8 +81,35 @@ function sanitizeRenderedHtml(htmlStr) {
 
 if (typeof io !== 'undefined') {
     try {
-        const socket = io('http://127.0.0.1:8932', { reconnection: true, reconnectionAttempts: Infinity, reconnectionDelay: 1000 });
+        const socket = io('http://127.0.0.1:8932', {
+            transports: ['polling', 'websocket'],
+            reconnection: true,
+            reconnectionAttempts: Infinity,
+            reconnectionDelay: 1000,
+            reconnectionDelayMax: 4000,
+            timeout: 15000
+        });
         window.socket = socket;
+        socket.on('connect', () => {
+            try {
+                if (typeof loadSystemNotices === 'function') loadSystemNotices(false);
+                if (typeof updateDesktopBillingStatus === 'function') updateDesktopBillingStatus();
+            } catch (_) {}
+        });
+        socket.on('disconnect', () => {
+            // Reconnection runs automatically; HTTP /api/status fallback handles live updates in the interim
+        });
+        socket.on('connect_error', () => {});
+        window.addEventListener('online', () => {
+            if (!socket.connected) {
+                try { socket.connect(); } catch (_) {}
+            }
+        });
+        window.addEventListener('focus', () => {
+            if (!socket.connected) {
+                try { socket.connect(); } catch (_) {}
+            }
+        });
         socket.on('token_usage_update', (data) => {
             updateWalletModalUI(data);
         });
@@ -1507,7 +1534,51 @@ document.addEventListener('DOMContentLoaded', () => {
             if (e.name === 'AbortError') {
                 aiMessage.setError("Stopped by user.");
             } else {
-                aiMessage.setError("Error connecting to backend.");
+                let recovered = false;
+                try {
+                    let pollMisses = 0;
+                    for (let w = 0; w < 240; w++) {
+                        if (currentAbortController && currentAbortController.signal.aborted) break;
+                        try {
+                            const stRes = await fetch('http://127.0.0.1:8932/api/status', { cache: 'no-store' });
+                            if (!stRes.ok) throw new Error(`HTTP ${stRes.status}`);
+                            pollMisses = 0;
+                            const st = await stRes.json();
+                            if (st.events) aiMessage.updateEvents(st.events);
+                            if (Array.isArray(st.plan) && typeof window.renderPlanDialogue === 'function') {
+                                window.renderPlanDialogue(st.plan, st.session_id || currentSessionId);
+                            }
+                            if (!st.is_processing) {
+                                const targetSid = st.session_id || currentSessionId;
+                                if (targetSid) {
+                                    const hRes = await fetch(`http://127.0.0.1:8932/api/history/${encodeURIComponent(targetSid)}`, { cache: 'no-store' });
+                                    if (hRes.ok) {
+                                        const sess = await hRes.json();
+                                        const msgs = Array.isArray(sess.messages) ? sess.messages : [];
+                                        const lastMsg = msgs.length ? msgs[msgs.length - 1] : null;
+                                        if (lastMsg && lastMsg.sender === 'AI') {
+                                            currentSessionId = targetSid;
+                                            if (lastMsg.events) aiMessage.updateEvents(lastMsg.events);
+                                            aiMessage.setReply(lastMsg.text || '', lastMsg.worked_for || null);
+                                            fetchDesktopHistory();
+                                            updateDesktopBillingStatus();
+                                            recovered = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                break;
+                            }
+                        } catch (_) {
+                            pollMisses += 1;
+                            if (pollMisses >= 3) break;
+                        }
+                        await new Promise(r => setTimeout(r, 1500));
+                    }
+                } catch (_) {}
+                if (!recovered) {
+                    aiMessage.setError("Error connecting to backend.");
+                }
             }
         } finally {
             pollStatus = false;
@@ -1897,6 +1968,11 @@ document.addEventListener('DOMContentLoaded', () => {
             if (!res.ok) throw new Error(`HTTP ${res.status}`);
             const data = await res.json();
             _sysStatsFailCount = 0;
+            const bootPanel = document.getElementById('boot-failure-panel');
+            if (bootPanel) bootPanel.remove();
+            if (window.socket && !window.socket.connected && typeof window.socket.connect === 'function') {
+                try { window.socket.connect(); } catch (_) {}
+            }
             document.getElementById('cpu-val').innerText = `${data.cpu.toFixed(1)}%`;
             document.getElementById('cpu-fill').style.width = `${data.cpu}%`;
             document.getElementById('ram-val').innerText = `${data.ram.toFixed(1)}%`;

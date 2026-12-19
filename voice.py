@@ -94,23 +94,101 @@ def register_spoken_text(text: str):
                 _last_spoken_phrases.append((p_clean, now))
 
 def _split_into_sentences(text: str) -> list:
-    """Splits text into natural sentence-sized chunks for instant streaming speech."""
+    """Splits cleaned text into natural speaking units by line/list-item and true sentence boundaries."""
     import re
-    raw_parts = re.split(r'(?<=[.!?\n])\s+', text)
+    if not text:
+        return []
+    lines = [ln.strip() for ln in re.split(r'\n+', text) if ln.strip()]
     sentences = []
-    for part in raw_parts:
-        part = part.strip()
-        if not part:
+    for line in lines:
+        raw_parts = re.split(r'(?<!\d)(?<=[.!?])\s+(?=[A-Z0-9"\'(])', line)
+        for part in raw_parts:
+            part = part.strip()
+            if not part:
+                continue
+            if len(part) > 180:
+                subs = re.split(r'(?<=[,;:])\s+', part)
+                for sub in subs:
+                    sub = sub.strip()
+                    if sub:
+                        if sentences and len(sub) < 12:
+                            sentences[-1] = f"{sentences[-1]} {sub}".strip()
+                        else:
+                            sentences.append(sub)
+            else:
+                if sentences and len(part) < 12 and not sentences[-1].endswith(('.', '!', '?', ':')):
+                    sentences[-1] = f"{sentences[-1]} {part}".strip()
+                else:
+                    sentences.append(part)
+    return sentences or ([text.strip()] if text.strip() else [])
+
+def _tts_speed_to_length_scale(tts_speed: str) -> float:
+    """Converts percentage speed like '+20%' or '-10%' into Piper length_scale."""
+    try:
+        s = str(tts_speed or "+0%").strip().replace("%", "")
+        pct = float(s)
+        factor = max(0.65, min(1.55, 1.0 + (pct / 100.0)))
+        return max(0.65, min(1.50, 1.0 / factor))
+    except Exception:
+        return 0.88
+
+def _build_piper_syn_config(tts_speed: str):
+    """Builds Piper SynthesisConfig with consistent volume (no per-chunk gain pumping) and speed."""
+    try:
+        from piper.config import SynthesisConfig
+        return SynthesisConfig(
+            length_scale=_tts_speed_to_length_scale(tts_speed),
+            normalize_audio=False,
+            volume=1.15,
+        )
+    except Exception:
+        return None
+
+def _trim_pcm_silence(arr, sample_rate: int, lead_ms: int = 20, tail_ms: int = 40, thresh: int = 140):
+    """Trims excessive leading/trailing near-silence padding from synthesized PCM chunks."""
+    import numpy as np
+    if arr is None or len(arr) == 0:
+        return arr
+    active = np.flatnonzero(np.abs(arr) > thresh)
+    if len(active) == 0:
+        return arr[:min(len(arr), int(sample_rate * 0.04))]
+    lead_pad = int(sample_rate * (lead_ms / 1000.0))
+    tail_pad = int(sample_rate * (tail_ms / 1000.0))
+    start = max(0, int(active[0]) - lead_pad)
+    end = min(len(arr), int(active[-1]) + 1 + tail_pad)
+    return arr[start:end]
+
+def _strip_markdown_tables(text: str) -> str:
+    """Removes Markdown pipe tables and divider rules so TTS never reads table syntax aloud."""
+    import re
+    if not text:
+        return ""
+    lines = text.splitlines()
+    out = []
+    sep_re = re.compile(r'^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?\s*$')
+    pipe_row_re = re.compile(r'^\s*\|.*\|\s*$')
+    hr_re = re.compile(r'^\s*(?:[-*_]\s*){3,}$')
+    i = 0
+    n = len(lines)
+    while i < n:
+        ln = lines[i]
+        if hr_re.match(ln) or sep_re.match(ln):
+            i += 1
             continue
-        if len(part) > 180:
-            subs = re.split(r'(?<=[,;:])\s+', part)
-            for sub in subs:
-                sub = sub.strip()
-                if sub:
-                    sentences.append(sub)
-        else:
-            sentences.append(part)
-    return sentences or [text]
+        # Detect table block: current line has '|' and either next line is a separator or >=2 pipe-bordered rows follow
+        if '|' in ln and (
+            (i + 1 < n and sep_re.match(lines[i + 1]))
+            or (pipe_row_re.match(ln) and i + 1 < n and pipe_row_re.match(lines[i + 1]))
+        ):
+            i += 1
+            while i < n and ('|' in lines[i] or sep_re.match(lines[i])):
+                if not lines[i].strip():
+                    break
+                i += 1
+            continue
+        out.append(ln)
+        i += 1
+    return "\n".join(out)
 
 def resolve_piper_path(voice: str) -> str:
     if not voice:
@@ -146,6 +224,9 @@ def resolve_piper_path(voice: str) -> str:
     return voice
 
 def _generate_audio_sync(text: str, voice: str, speed: str) -> bytes:
+    clean_text = clean_speech_text(text)
+    if not clean_text:
+        return b""
     try:
         settings = get_voice_settings()
         default_engine = "edge" if ("Neural" in voice or not voice.endswith(".onnx")) else "piper"
@@ -157,7 +238,7 @@ def _generate_audio_sync(text: str, voice: str, speed: str) -> bytes:
         if not voice or "piper-model" in voice or voice.endswith(".onnx"):
             voice = "en-US-AriaNeural"
         async def _gen():
-            comm = edge_tts.Communicate(text, voice, rate=speed)
+            comm = edge_tts.Communicate(clean_text, voice, rate=speed)
             audio_data = b""
             async for chunk in comm.stream():
                 if chunk["type"] == "audio":
@@ -171,76 +252,75 @@ def _generate_audio_sync(text: str, voice: str, speed: str) -> bytes:
     else:
         # Piper Offline Mode
         try:
-            import platform, subprocess, os, sys
-            piper_cmd = [sys.executable, "-m", "piper"]
-            if not voice or "Neural" in voice or not voice.endswith(".onnx"):
-                voice = "piper-model/en_US-lessac-medium.onnx"
-            voice = resolve_piper_path(voice)
-            
-            if not os.path.exists(voice) and voice.endswith(".onnx"):
-                parts = os.path.basename(voice).replace(".onnx", "").split("-")
-                if len(parts) >= 3 and parts[0].startswith("en_"):
-                    import urllib.request
-                    print(f"[Voice] Downloading requested voice model: {voice}...")
-                    try:
-                        speaker = parts[1]
-                        quality = parts[2]
-                        base_url = f"https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/{speaker}/{quality}/en_US-{speaker}-{quality}.onnx"
-                        target_dir = os.environ.get("TILUX_USER_DATA_DIR") or os.path.dirname(os.path.abspath(__file__))
-                        if not os.access(target_dir, os.W_OK):
-                            target_dir = os.path.expanduser("~/.cache/tilux")
-                        save_dir = os.path.join(target_dir, "piper-model")
-                        os.makedirs(save_dir, exist_ok=True)
-                        dest_file = os.path.join(save_dir, os.path.basename(voice))
-                        urllib.request.urlretrieve(base_url, dest_file)
-                        urllib.request.urlretrieve(base_url + ".json", dest_file + ".json")
-                        voice = dest_file
-                        print(f"[Voice] Successfully downloaded {speaker} voice to {voice}!")
-                    except Exception as e:
-                        print(f"[Voice] Failed to download {voice}: {e}")
-                        voice = resolve_piper_path("piper-model/en_US-lessac-medium.onnx")
-                
-            sup_piper = {}
-            if platform.system() == "Windows":
-                sup_piper["creationflags"] = 0x08000000
-            piper_proc = subprocess.Popen(
-                piper_cmd + ["--model", voice, "--output_raw"],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                **sup_piper
-            )
-            out, _ = piper_proc.communicate(input=text.encode('utf-8'))
-            
-            # Piper outputs raw s16le PCM at 22050Hz. Let's wrap it in a proper WAV header using Python's wave module so the browser can play it easily.
-            import wave, io
-            wav_io = io.BytesIO()
-            with wave.open(wav_io, 'wb') as wf:
-                wf.setnchannels(1)
-                wf.setsampwidth(2)
-                wf.setframerate(22050)
-                wf.writeframes(out)
-            return wav_io.getvalue()
+            voice_obj = get_piper_voice(voice)
+            if voice_obj:
+                import wave, io
+                import numpy as np
+                syn_cfg = _build_piper_syn_config(speed)
+                sr = getattr(voice_obj.config, "sample_rate", 22050)
+                pause_arr = np.zeros(int(sr * 0.09), dtype=np.int16)
+                parts = []
+                for sent in _split_into_sentences(clean_text):
+                    chunks = list(voice_obj.synthesize(sent, syn_config=syn_cfg)) if syn_cfg else list(voice_obj.synthesize(sent))
+                    for ch in chunks:
+                        pcm = _trim_pcm_silence(ch.audio_int16_array, sr)
+                        if len(pcm) > 0:
+                            parts.append(pcm)
+                            parts.append(pause_arr)
+                if parts:
+                    combined = np.concatenate(parts[:-1] if len(parts) > 1 else parts)
+                    wav_io = io.BytesIO()
+                    with wave.open(wav_io, 'wb') as wf:
+                        wf.setnchannels(1)
+                        wf.setsampwidth(2)
+                        wf.setframerate(sr)
+                        wf.writeframes(combined.tobytes())
+                    return wav_io.getvalue()
         except Exception as e:
             print(f"Piper generation error: {e}")
-            return b""
+        return b""
 
 _active_speech_streamer = None
 
 def clean_speech_text(text: str) -> str:
-    """Sanitizes Markdown and syntax out of text for spoken speech."""
+    """Sanitizes Markdown, tables, URLs, and paths and adds natural pauses across lists/lines."""
     import re
     if not text:
         return ""
-    clean = text.replace("—", "-").replace("–", "-")
-    clean = re.sub(r'!\[.*?\]\(.*?\)', '', clean)
-    clean = re.sub(r'\[(.*?)\]\(.*?\)', r'\1', clean)
+    clean = str(text).replace("\r\n", "\n").replace("\r", "\n").replace("—", "-").replace("–", "-")
     clean = re.sub(r'```[\s\S]*?```', '', clean)
-    clean = re.sub(r'`[^`]+`', '', clean)
+    clean = _strip_markdown_tables(clean)
+    clean = re.sub(r'!\[[^\]]*\]\([^\)]*\)', '', clean)
+    clean = re.sub(r'\[([^\]]+)\]\([^\)]+\)', r'\1', clean)
+    # Keep short plain words wrapped in backticks (e.g. `Settings`), drop code/path snippets
+    clean = re.sub(
+        r'`([^`\n]+)`',
+        lambda m: '' if any(ch in m.group(1) for ch in ('/', '\\', '_', '=', '(', ')', '{', '}', ';', '$')) else m.group(1),
+        clean,
+    )
     clean = re.sub(r'https?://[^\s]+', '', clean)
+    clean = re.sub(r'[A-Za-z]:\\[^\s]+', '', clean)
     clean = re.sub(r'(?<![a-zA-Z0-9])/[a-zA-Z0-9_./-]+', '', clean)
-    clean = re.sub(r'[*_~`#>]', '', clean).strip()
-    return clean
+
+    formatted_lines = []
+    for raw_line in clean.splitlines():
+        ln = raw_line.strip()
+        if not ln:
+            continue
+        ln = re.sub(r'^(?:>+|\#{1,6})\s*', '', ln)
+        ln = re.sub(r'^(?:[-*+•▪▫◦‣⁃]|\[[ xX]\])\s+', '', ln)
+        # Convert "1. Do X" -> "1, Do X" so TTS does not pause heavily on list numbers
+        ln = re.sub(r'^(\d{1,3})[.)]\s+', r'\1, ', ln)
+        ln = re.sub(r'[*_~`#>]', '', ln)
+        ln = re.sub(r'\s+', ' ', ln).strip()
+        if not ln or not re.search(r'[a-zA-Z0-9]', ln):
+            continue
+        # Ensure each list item / heading / line ends with punctuation for natural pitch & pause
+        if ln[-1] not in '.!?:;,':
+            ln += '.'
+        formatted_lines.append(ln)
+
+    return "\n".join(formatted_lines).strip()
 
 class SpeechStreamer:
     """Streams sentence chunks to Piper TTS with seamless pipelined playback and sub-second latency."""
@@ -281,14 +361,35 @@ class SpeechStreamer:
     def _run(self):
         import sounddevice as sd
         import numpy as np
-        import time, sys
+        import sys
         settings = get_voice_settings()
         tts_voice = settings.get("tts_voice", "piper-model/en_US-lessac-medium.onnx")
+        syn_cfg = _build_piper_syn_config(settings.get("tts_speed", "+20%"))
         voice_obj = get_piper_voice(tts_voice)
         sample_rate = getattr(voice_obj.config, "sample_rate", 22050) if voice_obj else 22050
+        pause_arr = np.zeros(int(sample_rate * 0.09), dtype=np.int16)
+        step = 1024
 
+        def _aborted():
+            if self.stop_event.is_set() or _stop_speech_event.is_set() or self.gen_id != _speech_generation_id:
+                return True
+            if "server" in sys.modules:
+                srv = sys.modules["server"]
+                if getattr(srv.brain, "abort_flag", False) or not getattr(srv, "is_voice_assistant_active", True):
+                    return True
+            return False
+
+        out_stream = None
         try:
-            while not self.stop_event.is_set() and not _stop_speech_event.is_set() and self.gen_id == _speech_generation_id:
+            if voice_obj:
+                try:
+                    with noalsaerr():
+                        out_stream = sd.OutputStream(samplerate=sample_rate, channels=1, dtype="int16")
+                        out_stream.start()
+                except Exception:
+                    out_stream = None
+
+            while not _aborted():
                 try:
                     sentence = self.queue.get(timeout=0.05)
                 except Empty:
@@ -297,11 +398,6 @@ class SpeechStreamer:
                     break
                 if not sentence.strip():
                     continue
-
-                if "server" in sys.modules:
-                    srv = sys.modules["server"]
-                    if getattr(srv.brain, "abort_flag", False) or not getattr(srv, "is_voice_assistant_active", True):
-                        break
 
                 clean = clean_speech_text(sentence)
                 if not clean:
@@ -314,48 +410,69 @@ class SpeechStreamer:
                         pass
 
                 if voice_obj:
-                    chunks = []
-                    for chunk in voice_obj.synthesize(clean):
-                        if self.stop_event.is_set() or _stop_speech_event.is_set() or self.gen_id != _speech_generation_id:
+                    for unit in _split_into_sentences(clean):
+                        if _aborted():
                             break
-                        chunks.append(chunk.audio_int16_bytes)
-                    if self.stop_event.is_set() or _stop_speech_event.is_set() or self.gen_id != _speech_generation_id:
-                        break
-                    if chunks:
+                        audio_np = _synth_piper_pcm(voice_obj, unit, syn_cfg, sample_rate, abort_check=_aborted)
+                        if audio_np is None or len(audio_np) == 0 or _aborted():
+                            continue
                         global _is_tts_playing
                         _is_tts_playing = True
-                        register_spoken_text(clean)
-                        audio_np = np.frombuffer(b"".join(chunks), dtype=np.int16)
-                        sd.play(audio_np, samplerate=sample_rate)
-                        duration_sec = len(audio_np) / float(sample_rate)
-                        t0 = time.time()
-                        while (time.time() - t0) < duration_sec:
-                            if self.stop_event.is_set() or _stop_speech_event.is_set() or self.gen_id != _speech_generation_id:
-                                sd.stop()
-                                _is_tts_playing = False
-                                mark_tts_finished()
-                                return
-                            if "server" in sys.modules:
-                                srv = sys.modules["server"]
-                                if getattr(srv.brain, "abort_flag", False) or not getattr(srv, "is_voice_assistant_active", True):
-                                    sd.stop()
-                                    _is_tts_playing = False
-                                    mark_tts_finished()
+                        register_spoken_text(unit)
+                        if out_stream is not None:
+                            for pos in range(0, len(audio_np), step):
+                                if _aborted():
                                     return
-                            time.sleep(0.015)
-                        try:
-                            sd.wait()
-                        except Exception:
-                            pass
+                                out_stream.write(audio_np[pos:pos + step])
+                            if not _aborted():
+                                out_stream.write(pause_arr)
+                        else:
+                            sd.play(audio_np, samplerate=sample_rate)
+                            duration_sec = len(audio_np) / float(sample_rate)
+                            t0 = time.time()
+                            while (time.time() - t0) < duration_sec:
+                                if _aborted():
+                                    sd.stop()
+                                    return
+                                time.sleep(0.015)
+                            try:
+                                sd.wait()
+                            except Exception:
+                                pass
                         mark_tts_finished()
                 else:
                     speak_os_fallback(clean)
         finally:
+            if out_stream is not None:
+                try:
+                    out_stream.stop()
+                    out_stream.close()
+                except Exception:
+                    pass
             _is_tts_playing = False
             mark_tts_finished()
 
+
+def _synth_piper_pcm(voice_obj, text_unit: str, syn_cfg, sample_rate: int, abort_check=None):
+    """Synthesizes one sentence/unit into trimmed 16-bit mono PCM."""
+    import numpy as np
+    chunks = []
+    try:
+        iterator = voice_obj.synthesize(text_unit, syn_config=syn_cfg) if syn_cfg is not None else voice_obj.synthesize(text_unit)
+    except TypeError:
+        iterator = voice_obj.synthesize(text_unit)
+    for chunk in iterator:
+        if abort_check and abort_check():
+            return None
+        chunks.append(chunk.audio_int16_array)
+    if not chunks:
+        return None
+    arr = np.concatenate(chunks)
+    return _trim_pcm_silence(arr, sample_rate)
+
+
 def speak(text: str):
-    """Converts text to speech and plays it with instantaneous sentence-pipelined streaming and zero lag."""
+    """Converts text to speech and plays it with continuous pipelined streaming and steady prosody."""
     global _speech_generation_id, _is_tts_playing
     clean_text = clean_speech_text(text)
     if not clean_text:
@@ -435,7 +552,7 @@ def speak(text: str):
                 speak_os_fallback(clean_text)
                 return
         else:
-            # Piper TTS Instant Sentence-Pipelined Streaming Mode
+            # Piper TTS Continuous Sentence-Pipelined Streaming Mode
             try:
                 voice_obj = get_piper_voice(tts_voice)
                 if not voice_obj:
@@ -447,30 +564,29 @@ def speak(text: str):
                 import time
 
                 sample_rate = getattr(voice_obj.config, "sample_rate", 22050)
+                syn_cfg = _build_piper_syn_config(tts_speed)
                 sentences = _split_into_sentences(clean_text)
                 if not sentences:
                     return
 
-                # Pipeline: synthesize sentences in background worker, play immediately as each chunk arrives
-                audio_queue = Queue(maxsize=3)
+                def _aborted():
+                    if my_gen_id != _speech_generation_id or _stop_speech_event.is_set():
+                        return True
+                    if "server" in sys.modules and getattr(sys.modules["server"].brain, "abort_flag", False):
+                        return True
+                    return False
+
+                # Pipeline: synthesize units in background worker, play continuously through one OutputStream
+                audio_queue = Queue(maxsize=4)
                 synth_done = threading.Event()
 
                 def _synthesize_worker():
                     try:
                         for s in sentences:
-                            if my_gen_id != _speech_generation_id or _stop_speech_event.is_set():
+                            if _aborted():
                                 break
-                            if "server" in sys.modules and getattr(sys.modules["server"].brain, "abort_flag", False):
-                                break
-                            chunks = []
-                            for chunk in voice_obj.synthesize(s):
-                                if my_gen_id != _speech_generation_id or _stop_speech_event.is_set():
-                                    break
-                                chunks.append(chunk.audio_int16_bytes)
-                            if my_gen_id != _speech_generation_id or _stop_speech_event.is_set():
-                                break
-                            if chunks:
-                                arr = np.frombuffer(b"".join(chunks), dtype=np.int16)
+                            arr = _synth_piper_pcm(voice_obj, s, syn_cfg, sample_rate, abort_check=_aborted)
+                            if arr is not None and len(arr) > 0 and not _aborted():
                                 audio_queue.put(arr)
                     except Exception as e:
                         print(f"[Voice] Sentence synthesis notice: {e}")
@@ -480,40 +596,58 @@ def speak(text: str):
                 worker_thread = threading.Thread(target=_synthesize_worker, daemon=True)
                 worker_thread.start()
 
-                # Immediately play audio chunks as each sentence finishes synthesis (~40ms for 1st sentence)
-                while not _stop_speech_event.is_set() and my_gen_id == _speech_generation_id:
-                    if audio_queue.empty() and synth_done.is_set():
-                        break
+                pause_arr = np.zeros(int(sample_rate * 0.085), dtype=np.int16)
+                step = 1024
+                out_stream = None
+                try:
                     try:
-                        audio_np = audio_queue.get(timeout=0.03)
-                    except Empty:
-                        continue
-
-                    if my_gen_id != _speech_generation_id or _stop_speech_event.is_set():
-                        sd.stop()
-                        break
-
-                    sd.stop()
-                    _is_tts_playing = True
-                    sd.play(audio_np, samplerate=sample_rate)
-                    duration_sec = len(audio_np) / float(sample_rate)
-                    start_time = time.time()
-
-                    # High-frequency polling (15ms) for instantaneous abort
-                    while (time.time() - start_time) < duration_sec:
-                        if my_gen_id != _speech_generation_id or _stop_speech_event.is_set():
-                            sd.stop()
-                            return
-                        if "server" in sys.modules and getattr(sys.modules["server"].brain, "abort_flag", False):
-                            sd.stop()
-                            return
-                        time.sleep(0.015)
-                    try:
-                        sd.wait()
+                        with noalsaerr():
+                            out_stream = sd.OutputStream(samplerate=sample_rate, channels=1, dtype="int16")
+                            out_stream.start()
                     except Exception:
-                        pass
+                        out_stream = None
 
-                sd.stop()
+                    while not _aborted():
+                        if audio_queue.empty() and synth_done.is_set():
+                            break
+                        try:
+                            audio_np = audio_queue.get(timeout=0.03)
+                        except Empty:
+                            continue
+
+                        if _aborted():
+                            break
+
+                        _is_tts_playing = True
+                        if out_stream is not None:
+                            for pos in range(0, len(audio_np), step):
+                                if _aborted():
+                                    break
+                                out_stream.write(audio_np[pos:pos + step])
+                            if not _aborted() and not (audio_queue.empty() and synth_done.is_set()):
+                                out_stream.write(pause_arr)
+                        else:
+                            sd.stop()
+                            sd.play(audio_np, samplerate=sample_rate)
+                            duration_sec = len(audio_np) / float(sample_rate)
+                            start_time = time.time()
+                            while (time.time() - start_time) < duration_sec:
+                                if _aborted():
+                                    sd.stop()
+                                    return
+                                time.sleep(0.015)
+                            try:
+                                sd.wait()
+                            except Exception:
+                                pass
+                finally:
+                    if out_stream is not None:
+                        try:
+                            out_stream.stop()
+                            out_stream.close()
+                        except Exception:
+                            pass
+
                 mark_tts_finished()
             except Exception as e:
                 print(f"[Voice] Piper TTS error: {e}. Falling back to OS speech...")
@@ -784,11 +918,12 @@ def get_whisper_model():
         return _whisper_model
 
 def init_voice_models():
-    """Warms up Groq client immediately and preloads Piper only when offline ONNX TTS is enabled."""
+    """Warms up Groq client + TLS socket pool and preloads Piper only when offline ONNX TTS is enabled."""
     import threading
     def _loader():
         try:
             get_groq_client()
+            warm_groq_connection(force=True)
             settings = get_voice_settings()
             if settings.get("tts_enabled", True):
                 tts_voice = settings.get("tts_voice", "piper-model/en_US-lessac-medium.onnx")
@@ -799,37 +934,94 @@ def init_voice_models():
     threading.Thread(target=_loader, daemon=True).start()
 
 _cached_groq_client = None
+_cached_groq_key_used = None
+_invalid_groq_keys = set()
+_cached_input_stream_params = None
+_cached_hp_sos = {}
+_last_groq_warm_ts = 0.0
+_groq_client_lock = threading.Lock()
+_groq_warm_lock = threading.Lock()
+_last_groq_network_error = False
+_last_groq_succeeded = False
 
-def get_groq_client():
-    global _cached_groq_client
-    if _cached_groq_client is not None:
-        return _cached_groq_client
+
+def _resolve_groq_api_key() -> str:
     import os
+    try:
+        settings_key = str(get_voice_settings().get("groq_api_key") or "").strip()
+        if settings_key:
+            return settings_key
+    except Exception:
+        pass
     try:
         try:
             from vault import get_credential
         except ImportError:
             from credentials import get_credential
-        groq_key = get_credential("GROQ_API_KEY") or os.getenv("GROQ_API_KEY")
+        groq_key = get_credential("GROQ_API_KEY") or os.getenv("GROQ_API_KEY") or ""
     except Exception:
-        groq_key = os.getenv("GROQ_API_KEY")
-        
-    if not groq_key:
+        groq_key = os.getenv("GROQ_API_KEY") or ""
+    return groq_key.strip()
+
+
+def warm_groq_connection(force: bool = False):
+    """Pre-opens/refreshes the TLS keep-alive socket to api.groq.com asynchronously."""
+    global _last_groq_warm_ts
+    import time
+    key = _resolve_groq_api_key()
+    if not key or key in _invalid_groq_keys:
+        return
+    now = time.monotonic()
+    with _groq_warm_lock:
+        if not force and (now - _last_groq_warm_ts) < 40.0:
+            return
+        _last_groq_warm_ts = now
+
+    def _ping():
+        client = get_groq_client()
+        if client is None:
+            return
+        try:
+            client.models.list(timeout=2.0)
+        except Exception:
+            pass
+
+    threading.Thread(target=_ping, daemon=True, name="TiluxGroqWarm").start()
+
+
+def get_groq_client():
+    global _cached_groq_client, _cached_groq_key_used
+    groq_key = _resolve_groq_api_key()
+    if not groq_key or groq_key in _invalid_groq_keys:
         return None
-    try:
-        from openai import OpenAI
-        _cached_groq_client = OpenAI(
-            base_url="https://api.groq.com/openai/v1",
-            api_key=groq_key,
-            timeout=3.5
-        )
+    if _cached_groq_client is not None and _cached_groq_key_used == groq_key:
         return _cached_groq_client
-    except Exception as e:
-        print(f"[Voice] Groq client init notice: {e}")
-        return None
+    with _groq_client_lock:
+        groq_key = _resolve_groq_api_key()
+        if not groq_key or groq_key in _invalid_groq_keys:
+            return None
+        if _cached_groq_client is not None and _cached_groq_key_used == groq_key:
+            return _cached_groq_client
+        try:
+            from openai import OpenAI
+            _cached_groq_client = OpenAI(
+                base_url="https://api.groq.com/openai/v1",
+                api_key=groq_key,
+                timeout=3.5,
+                max_retries=0
+            )
+            _cached_groq_key_used = groq_key
+            return _cached_groq_client
+        except Exception as e:
+            print(f"[Voice] Groq client init notice: {e}")
+            return None
+
 
 def transcribe_groq_whisper(audio_np, sample_rate: int = 16000) -> str:
     """Ultra-fast Groq LPU Whisper transcription (~100-300ms latency)."""
+    global _last_groq_network_error, _last_groq_succeeded, _last_groq_warm_ts, _cached_groq_client, _cached_groq_key_used
+    _last_groq_network_error = False
+    _last_groq_succeeded = False
     client = get_groq_client()
     if client is None:
         return ""
@@ -852,13 +1044,33 @@ def transcribe_groq_whisper(audio_np, sample_rate: int = 16000) -> str:
             file=buf,
             language="en"
         )
+        _last_groq_warm_ts = time.monotonic()
+        _last_groq_succeeded = True
         text = getattr(res, "text", str(res)).strip()
         # Filter hallucinated single periods or generic silence markers
         if text and text not in [".", "..", "...", "you", "Thank you.", "Thank you!"]:
             elapsed = time.time() - t0
             print(f"[Voice] ⚡ Groq LPU Whisper STT ({elapsed:.2f}s): '{text}'")
             return text
+        return ""
     except Exception as e:
+        err_low = str(e).lower()
+        if "401" in err_low or "invalid_api_key" in err_low or "invalid api key" in err_low:
+            if _cached_groq_key_used:
+                _invalid_groq_keys.add(_cached_groq_key_used)
+            _cached_groq_client = None
+            _cached_groq_key_used = None
+            try:
+                import sys
+                if "server" in sys.modules and hasattr(sys.modules["server"], "record_system_notice"):
+                    sys.modules["server"].record_system_notice(
+                        "voice", "warning", "Voice Transcription Fallback Active",
+                        "Fast Groq Whisper key returned 401; falling back to Google/local STT until updated."
+                    )
+            except Exception:
+                pass
+        if any(k in err_low for k in ("connection", "timed out", "timeout", "name or service", "dns", "resolve")):
+            _last_groq_network_error = True
         print(f"[Voice] Groq Whisper error: {e}")
     return ""
 
@@ -932,9 +1144,14 @@ def listen(on_recording_done=None, in_wake_session: bool = False) -> str:
         return ""
 
     # Short settle window when switching directly from wake-word stream to capture stream
-    time.sleep(0.04)
+    time.sleep(0.015)
 
-    def _select_input_stream_params():
+    def _select_input_stream_params(force_refresh: bool = False):
+        global _cached_input_stream_params
+        sd_key = id(sd)
+        if not force_refresh and _cached_input_stream_params is not None and _cached_input_stream_params[0] == sd_key:
+            return _cached_input_stream_params[1]
+
         dev_idx = None
         try:
             default_info = sd.query_devices(kind='input')
@@ -963,14 +1180,21 @@ def listen(on_recording_done=None, in_wake_session: bool = False) -> str:
         except Exception:
             pass
 
+        resolved = (dev_idx, 16000, 1)
+        found = False
         for ch in ([1, 2] if max_ch >= 2 else [1]):
             for cand in candidates:
                 try:
                     sd.check_input_settings(device=dev_idx, samplerate=cand, channels=ch, dtype='float32')
-                    return dev_idx, cand, ch
+                    resolved = (dev_idx, cand, ch)
+                    found = True
+                    break
                 except Exception:
                     continue
-        return dev_idx, 16000, 1
+            if found:
+                break
+        _cached_input_stream_params = (sd_key, resolved)
+        return resolved
 
     dev_idx, hw_rate, hw_channels = _select_input_stream_params()
     sample_rate = 16000
@@ -981,16 +1205,16 @@ def listen(on_recording_done=None, in_wake_session: bool = False) -> str:
     chunk_sec = 0.05
     frames_per_chunk = int(hw_rate * chunk_sec) # 50ms chunks for responsive VAD cutoff
     
-    SILENCE_DURATION = 0.55     # Trailing silence before cutoff (~550ms natural pause)
+    SILENCE_DURATION = 0.42     # Trailing silence before cutoff (~420ms natural pause)
     MAX_RECORD_DURATION = 15.0  # Max seconds for a single voice utterance
     INITIAL_TIMEOUT = 25.0      # Stays awake 25s if user hasn't started speaking
-    POST_SPEECH_TIMEOUT = 1.35  # Safety cutoff after speech if room has ambient fan noise
+    POST_SPEECH_TIMEOUT = 0.95  # Safety cutoff after speech if room has ambient fan noise
     
     max_silence_chunks = int(SILENCE_DURATION / chunk_sec)
     max_chunks = int(MAX_RECORD_DURATION / chunk_sec)
     initial_timeout_chunks = int(INITIAL_TIMEOUT / chunk_sec)
     min_speech_chunks = int(0.20 / chunk_sec) # At least ~200ms sustained speech
-    pre_roll_chunks = 4                       # Keep only ~200ms pre-speech roll so dead silence isn't uploaded
+    pre_roll_chunks = 2                       # Keep only ~100ms pre-speech roll so dead silence isn't uploaded
     
     silence_chunks_count = 0
     speech_chunks_count = 0
@@ -1005,12 +1229,15 @@ def listen(on_recording_done=None, in_wake_session: bool = False) -> str:
     dynamic_silence_threshold = 0.006
     is_calibrated = False
 
-    # Low-Frequency Hum Filter: 160Hz 2nd-order Butterworth high-pass filter
+    # Low-Frequency Hum Filter: 160Hz 2nd-order Butterworth high-pass filter (cached per sample rate)
     sos = None
     zi = None
     try:
         import scipy.signal as signal
-        sos = signal.butter(2, 160.0 / (hw_rate / 2.0), btype='high', output='sos')
+        sos = _cached_hp_sos.get(hw_rate)
+        if sos is None:
+            sos = signal.butter(2, 160.0 / (hw_rate / 2.0), btype='high', output='sos')
+            _cached_hp_sos[hw_rate] = sos
         zi = signal.sosfilt_zi(sos)
     except Exception:
         pass
@@ -1077,6 +1304,7 @@ def listen(on_recording_done=None, in_wake_session: bool = False) -> str:
                             silence_chunks_count = 0
                             last_speech_time = now
                             peak_speech_rms = rms
+                            warm_groq_connection()
                         else:
                             # Adaptively track rising background noise (e.g. laptop fan/AC hum)
                             if rms < 0.025:
@@ -1140,8 +1368,8 @@ def listen(on_recording_done=None, in_wake_session: bool = False) -> str:
                 sd._initialize()
             except Exception:
                 pass
-            time.sleep(0.25)
-            dev_idx, hw_rate, hw_channels = _select_input_stream_params()
+            time.sleep(0.20)
+            dev_idx, hw_rate, hw_channels = _select_input_stream_params(force_refresh=True)
             frames_per_chunk = int(hw_rate * chunk_sec)
             audio_buffer = []
             rec_state = _record_with_stream()
@@ -1151,6 +1379,11 @@ def listen(on_recording_done=None, in_wake_session: bool = False) -> str:
                         
         if not has_spoken or not audio_buffer:
             return ""
+
+        # Trim trailing silence tail (keep ~100ms soft tail pad so word endings aren't clipped)
+        if silence_chunks_count > 2 and len(audio_buffer) > silence_chunks_count:
+            trim_n = silence_chunks_count - 2
+            del audio_buffer[-trim_n:]
             
         audio_np = np.concatenate(audio_buffer)
 
@@ -1204,22 +1437,27 @@ def listen(on_recording_done=None, in_wake_session: bool = False) -> str:
             if groq_text in GENERIC_HALLUCINATIONS:
                 return ""
             return _filter_echo(groq_text)
+        if _last_groq_succeeded:
+            return ""
 
-        # 2. Fast Cloud Speech Recognition Fallback (Google STT ~350ms)
-        try:
-            import speech_recognition as sr
-            int16_bytes = (np.clip(audio_np, -1.0, 1.0) * 32767).astype(np.int16).tobytes()
-            audio_data = sr.AudioData(int16_bytes, sample_rate, 2)
-            r = sr.Recognizer()
+        # 2. Fast Cloud Speech Recognition Fallback (skip when offline/DNS already failed on Groq)
+        if not _last_groq_network_error:
             try:
-                text = r.recognize_google(audio_data, language="en-US").strip()
-            except Exception:
-                text = r.recognize_google(audio_data, language="en-NG").strip()
-            if text and text not in GENERIC_HALLUCINATIONS:
-                print(f"[Voice] Google STT transcript: '{text}'")
-                return _filter_echo(text)
-        except Exception as fast_err:
-            print(f"[Voice] Google STT unavailable ({fast_err}). Using Faster-Whisper fallback...")
+                import speech_recognition as sr
+                int16_bytes = (np.clip(audio_np, -1.0, 1.0) * 32767).astype(np.int16).tobytes()
+                audio_data = sr.AudioData(int16_bytes, sample_rate, 2)
+                r = sr.Recognizer()
+                try:
+                    text = r.recognize_google(audio_data, language="en-US").strip()
+                except Exception:
+                    text = r.recognize_google(audio_data, language="en-NG").strip()
+                if text and text not in GENERIC_HALLUCINATIONS:
+                    print(f"[Voice] Google STT transcript: '{text}'")
+                    return _filter_echo(text)
+            except Exception as fast_err:
+                print(f"[Voice] Google STT unavailable ({fast_err}). Using Faster-Whisper fallback...")
+        else:
+            print("[Voice] Network unreachable for cloud STT. Using local Faster-Whisper fallback...")
 
         # 3. Resilient Offline Fallback (Faster-Whisper on-device CPU, loaded lazily only when needed)
         model = get_whisper_model()
